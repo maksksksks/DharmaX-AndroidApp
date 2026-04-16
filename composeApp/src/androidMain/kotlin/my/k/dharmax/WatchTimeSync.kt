@@ -11,7 +11,7 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
-import android.location.LocationManager
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.CancellationException
@@ -34,14 +34,14 @@ class WatchTimeSync(private val context: Context) {
         private const val TAG = "WatchTimeSync"
         val SERVICE_UUID: UUID = UUID.fromString("00001234-0000-1000-8000-00805f9b34fb")
         val CHAR_UUID: UUID = UUID.fromString("00005678-0000-1000-8000-00805f9b34fb")
-        const val DEVICE_NAME = "WristWatch"
+        const val DEVICE_NAME = "DharmaX"
 
         private const val SCAN_TIMEOUT_MS = 10_000L
         private const val CONNECT_TIMEOUT_MS = 15_000L
         private const val WRITE_TIMEOUT_MS = 3_000L
 
-        // Код ошибки сканирования для API 31+ (если выключена геолокация)
-        private const val SCAN_FAILED_LOCATION_SERVICE_DISABLED = 5
+        private const val PREFS_NAME = "ble_prefs"
+        private const val KEY_MAC_ADDRESS = "device_mac"
     }
 
     sealed class BleState {
@@ -92,12 +92,17 @@ class WatchTimeSync(private val context: Context) {
     private var targetCharacteristic: BluetoothGattCharacteristic? = null
     private val gattEvents = Channel<GattEvent>(Channel.UNLIMITED)
 
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
     private val gattCallback = object : BluetoothGattCallback() {
 
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    // ★ Сохраняем MAC при успешном подключении
+                    saveMac(gatt.device.address)
                     Log.i(TAG, "GATT подключено, обнаруживаем сервисы...")
                     gatt.discoverServices()
                 }
@@ -137,21 +142,48 @@ class WatchTimeSync(private val context: Context) {
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     suspend fun scanAndConnect() {
         try {
-            _state.value = BleState.Scanning
-
             val adapter = BluetoothAdapter.getDefaultAdapter()
                 ?: return updateError("Bluetooth недоступен")
 
             if (!adapter.isEnabled) return updateError("Включите Bluetooth!")
 
-            // КРИТИЧЕСКАЯ ПРОВЕРКА: геолокация должна быть включена для BLE сканирования
-            if (!isLocationEnabled()) return updateError("Включите геолокацию (Location)!")
+            // ★★★ АВТОКОННЕКТ ПО MAC ★★★
+            val savedMac = getSavedMac()
+            if (savedMac != null) {
+                Log.i(TAG, "Найден сохраненный MAC: $savedMac. Пробуем быстрое подключение...")
+                _state.value = BleState.Connecting
 
+                try {
+                    val device = adapter.getRemoteDevice(savedMac)
+                    val gatt = connectToDevice(device)
+                    if (gatt != null) {
+                        val characteristic = findCharacteristic(gatt)
+                        if (characteristic != null) {
+                            bluetoothGatt = gatt
+                            targetCharacteristic = characteristic
+                            _state.value = BleState.Connected
+                            return // Успешный автоподключение!
+                        } else {
+                            // Сервис не найден (редко), переподключаемся
+                            gatt.disconnect()
+                            gatt.close()
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Устройство не в зоне досягаемости или MAC изменился
+                    Log.w(TAG, "Быстрое подключение не удалось, запускаем сканирование", e)
+                }
+
+                // Если быстрое подключение провалилось - сбрасываем MAC и идем сканировать
+                clearMac()
+            }
+
+            // ★★★ ОБЫЧНОЕ СКАНИРОВАНИЕ ★★★
+            _state.value = BleState.Scanning
             val device = scanForDevice(adapter)
                 ?: return updateError("Устройство не найдено (${SCAN_TIMEOUT_MS / 1000} сек)")
 
             _state.value = BleState.Connecting
-
             val gatt = connectToDevice(device)
                 ?: return updateError("Не удалось подключиться к устройству")
 
@@ -183,7 +215,6 @@ class WatchTimeSync(private val context: Context) {
             val payload = encodeTimePayload()
             val epochSec = (System.currentTimeMillis() / 1000L).toInt()
             Log.i(TAG, "Отправляем время: $epochSec сек")
-            Log.d(TAG, "Payload: ${payload.toHexString()}")
 
             val success = writeCharacteristic(gatt, characteristic, payload)
 
@@ -237,8 +268,10 @@ class WatchTimeSync(private val context: Context) {
                     val callback = object : ScanCallback() {
                         override fun onScanResult(callbackType: Int, result: ScanResult) {
                             val device = result.device
-                            // В новом API имя часто лежит в скан-рекорде, а не в кэше устройства!
-                            val name = device.name ?: result.scanRecord?.deviceName
+                            // ★ ВАЖНО: Приоритет имени из рекламного пакета!
+                            // device.name берется из кэша Android и может быть старым (WristWatch).
+                            // result.scanRecord?.deviceName берется прямо из эфира.
+                            val name = result.scanRecord?.deviceName ?: device.name
 
                             if (name?.equals(DEVICE_NAME, ignoreCase = true) == true && cont.isActive) {
                                 Log.i(TAG, "Найдено: $name (${device.address})")
@@ -248,11 +281,11 @@ class WatchTimeSync(private val context: Context) {
 
                         override fun onScanFailed(errorCode: Int) {
                             val msg = when (errorCode) {
-                                SCAN_FAILED_ALREADY_STARTED -> "Сканирование уже запущено"
-                                SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> "Ошибка регистрации приложения"
-                                SCAN_FAILED_INTERNAL_ERROR -> "Внутренняя ошибка"
-                                SCAN_FAILED_FEATURE_UNSUPPORTED -> "Не поддерживается"
-                                SCAN_FAILED_LOCATION_SERVICE_DISABLED -> "Включите геолокацию (Location)"
+                                1 -> "Сканирование уже запущено"
+                                2 -> "Ошибка регистрации приложения"
+                                3 -> "Внутренняя ошибка"
+                                4 -> "Не поддерживается"
+                                5 -> "Включите геолокацию (для Android 11 и ниже)"
                                 else -> "Код ошибки: $errorCode"
                             }
                             Log.e(TAG, "Сканирование не удалось: $msg")
@@ -276,6 +309,8 @@ class WatchTimeSync(private val context: Context) {
     private suspend fun connectToDevice(device: BluetoothDevice): BluetoothGatt? {
         drainGattEvents()
 
+        // ★ ВАЖНО: Используем autoConnect = false для прямого подключения.
+        // Если использовать true, подключение повиснет в фоне на 30+ секунд, если устройства нет рядом.
         val gatt = device.connectGatt(context, false, gattCallback)
 
         return withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
@@ -298,7 +333,7 @@ class WatchTimeSync(private val context: Context) {
         }
     }
 
-    // ==================== Characteristic ====================
+    // ==================== Characteristic & Write ====================
 
     @SuppressLint("MissingPermission")
     private fun findCharacteristic(gatt: BluetoothGatt): BluetoothGattCharacteristic? {
@@ -315,8 +350,6 @@ class WatchTimeSync(private val context: Context) {
             }
     }
 
-    // ==================== Write ====================
-
     @SuppressLint("MissingPermission")
     private suspend fun writeCharacteristic(
         gatt: BluetoothGatt,
@@ -324,6 +357,8 @@ class WatchTimeSync(private val context: Context) {
         payload: ByteArray
     ): Boolean {
         drainGattEvents()
+
+        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
 
         characteristic.value = payload
         if (!gatt.writeCharacteristic(characteristic)) {
@@ -346,18 +381,9 @@ class WatchTimeSync(private val context: Context) {
     // ==================== Helpers ====================
 
     private fun encodeTimePayload(timestampMs: Long = System.currentTimeMillis()): ByteArray {
-        // 1. Базовое время по Гринвичу (UTC) в секундах
         val utcEpochSec = timestampMs / 1000L
-
-        // 2. Получаем смещение часового пояса телефона в секундах
-        // Для московского времени (UTC+3) это будет 10800 секунд
         val offsetSec = TimeZone.getDefault().getOffset(timestampMs) / 1000L
-
-        // 3. Прибавляем смещение к UTC, чтобы часы получили локальное время
         val localEpochSec = (utcEpochSec + offsetSec).toInt()
-
-        Log.i(TAG, "Отправляем локальное время: $localEpochSec сек (смещение часового пояса: $offsetSec)")
-
         return ByteBuffer.allocate(4)
             .order(ByteOrder.LITTLE_ENDIAN)
             .putInt(localEpochSec)
@@ -375,16 +401,6 @@ class WatchTimeSync(private val context: Context) {
         }
     }
 
-    private fun isLocationEnabled(): Boolean {
-        val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        return locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true ||
-                locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
-    }
-
-    private fun drainGattEvents() {
-        while (gattEvents.tryReceive().isSuccess) { /* очистка */ }
-    }
-
     private fun updateError(message: String) {
         Log.e(TAG, message)
         _state.value = BleState.Error(message)
@@ -392,4 +408,22 @@ class WatchTimeSync(private val context: Context) {
 
     private fun ByteArray.toHexString(): String =
         joinToString(", ") { "0x%02X".format(it) }
+
+    // ★★★ Preferences for MAC ★★★
+
+    private fun saveMac(mac: String) {
+        prefs.edit().putString(KEY_MAC_ADDRESS, mac).apply()
+    }
+
+    private fun getSavedMac(): String? {
+        return prefs.getString(KEY_MAC_ADDRESS, null)
+    }
+
+    private fun clearMac() {
+        prefs.edit().remove(KEY_MAC_ADDRESS).apply()
+    }
+
+    private fun drainGattEvents() {
+        while (gattEvents.tryReceive().isSuccess) { /* очистка */ }
+    }
 }

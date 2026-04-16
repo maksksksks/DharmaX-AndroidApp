@@ -93,7 +93,7 @@ fun WristWatchApp() {
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "⌚ WristWatch",
+            text = "⌚ DharmaX",
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.primary
