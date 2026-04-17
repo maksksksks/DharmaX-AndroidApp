@@ -119,6 +119,7 @@ fun WristWatchApp() {
         Spacer(modifier = Modifier.height(32.dp))
 
         // Кнопка: Подключить / Переподключить
+        // Кнопка: Подключить / Переподключить
         Button(
             onClick = {
                 scope.launch {
@@ -126,6 +127,8 @@ fun WristWatchApp() {
                         watchSync.disconnect()
                         delay(300)
                     }
+                    // ★ ЗАПУСКАЕМ ФОНОВЫЙ СЕРВИС ПЕРЕД ПОДКЛЮЧЕНИЕМ
+                    BleForegroundService.start(context)
                     watchSync.scanAndConnect()
                 }
             },
@@ -157,7 +160,11 @@ fun WristWatchApp() {
 
         // Кнопка: Отключиться
         OutlinedButton(
-            onClick = { watchSync.disconnect() },
+            onClick = {
+                watchSync.disconnect()
+                // ★ ОСТАНАВЛИВАЕМ ФОНОВЫЙ СЕРВИС
+                BleForegroundService.stop(context)
+            },
             enabled = bleState !is WatchTimeSync.BleState.Idle &&
                     bleState !is WatchTimeSync.BleState.Scanning,
             modifier = Modifier
@@ -286,18 +293,20 @@ private fun formatCurrentTime(): String =
 
 object BlePermissions {
     fun getRequiredPermissions(): Array<String> {
-        // На Android 12+ нужны новые разрешения BLUETOOTH_SCAN и BLUETOOTH_CONNECT.
-        // На более старых версиях нужно разрешение на местоположение для сканирования BLE.
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
+        val permissions = mutableListOf<String>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
         } else {
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+
+        // ★ Запрос разрешения на уведомления для Android 13+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        return permissions.toTypedArray()
     }
 }
