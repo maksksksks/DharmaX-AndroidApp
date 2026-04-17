@@ -2,6 +2,7 @@ package my.k.dharmax
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -23,6 +24,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +43,9 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
 
 class MainActivity : ComponentActivity() {
 
@@ -67,7 +72,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WristWatchApp() {
     val context = LocalContext.current
-    val watchSync = remember { WatchTimeSync(context) }
+    val watchSync = remember { WatchTimeSync.getInstance(context) }
     val bleState by watchSync.state.collectAsState()
     val scope = rememberCoroutineScope()
 
@@ -160,6 +165,63 @@ fun WristWatchApp() {
                 .height(48.dp)
         ) {
             Text(text = "Отключиться")
+        }
+
+        // === Проверка доступа к уведомлениям ===
+        val lifecycleOwner = LocalLifecycleOwner.current
+        var isNotificationAccessGranted by remember {
+            mutableStateOf(isNotificationListenerEnabled(context))
+        }
+
+        // ★ Слушаем жизненный цикл: когда возвращаемся из настроек - проверяем снова
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    isNotificationAccessGranted = isNotificationListenerEnabled(context)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (!isNotificationAccessGranted) {
+            Button(
+                onClick = {
+                    val intent = Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                    context.startActivity(intent)
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF9800))
+            ) {
+                Text(text = "⚠️ Включить доступ к уведомлениям")
+            }
+        } else {
+            Text(
+                text = "✅ Доступ к уведомлениям разрешен",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF388E3C)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        val testScope = rememberCoroutineScope()
+
+        // ★ ТЕСТОВАЯ КНОПКА ★
+        Button(
+            onClick = {
+                testScope.launch {
+                    val bleSync = WatchTimeSync.getInstance(context)
+                    // Отправляем тестовое сообщение с кириллицей
+                    bleSync.sendNotificationText("Тест: Привет с андроида! Проверка кириллицы 12345")
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)) // Зеленая кнопка
+        ) {
+            Text(text = "🧪 Тест: Отправить текст на часы")
         }
 
         Spacer(modifier = Modifier.height(24.dp))
