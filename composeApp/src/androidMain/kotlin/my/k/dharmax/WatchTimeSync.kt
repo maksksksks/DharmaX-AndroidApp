@@ -10,16 +10,23 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
@@ -31,6 +38,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 class WatchTimeSync private constructor(private val context: Context) {
+
+    // ★ Добавляем скоуп для фоновых корутин внутри синглтона
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // ★ Флаг: нужно ли пытаться автоподключиться при обрыве
+    private var autoReconnectEnabled = false
+    private var isReceiverRegistered = false
+
+    private var isBluetoothOn = true
 
     companion object {
         private const val TAG = "WatchTimeSync"
@@ -109,6 +125,53 @@ class WatchTimeSync private constructor(private val context: Context) {
     private val gattEvents = Channel<GattEvent>(Channel.UNLIMITED)
     private val writeMutex = Mutex()
 
+    // ★ Ресивер для отслеживания включения Bluetooth на телефоне
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                when (state) {
+                    BluetoothAdapter.STATE_OFF -> {
+                        isBluetoothOn = false
+                        bluetoothGatt?.close()
+                        bluetoothGatt = null
+                    }
+                    BluetoothAdapter.STATE_ON -> {
+                        isBluetoothOn = true
+                        if (autoReconnectEnabled) {
+                            scope.launch {
+                                delay(1500)
+                                // ★ Когда BT включился, GATT объект убит системой.
+                                // Создаем НОВЫЙ с autoConnect=true
+                                startAutoConnect()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ★ Вызывай этот метод при успешном ручном подключении в scanAndConnect
+    private fun enableAutoReconnect() {
+        autoReconnectEnabled = true
+        if (!isReceiverRegistered) {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            context.registerReceiver(bluetoothStateReceiver, filter)
+            isReceiverRegistered = true
+        }
+    }
+
+    // ★ Очистка при ручном отключении
+    private fun disableAutoReconnect() {
+        autoReconnectEnabled = false
+        if (isReceiverRegistered) {
+            try { context.unregisterReceiver(bluetoothStateReceiver) } catch (e: Exception) {}
+            isReceiverRegistered = false
+        }
+    }
+
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -120,13 +183,33 @@ class WatchTimeSync private constructor(private val context: Context) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     saveMac(gatt.device.address)
                     Log.i(TAG, "GATT подключено, обнаруживаем сервисы...")
-                    //gatt.discoverServices()
-                    gatt.requestMtu(512)
+                    gatt.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     Log.w(TAG, "GATT отключено (status=$status)")
-                    handleUnexpectedDisconnect()
-                    gattEvents.trySend(GattEvent.Disconnected(status))
+
+                    // ★★★ ЛОГИКА MESHTASTIC ★★★
+                    if (autoReconnectEnabled && status != 0) {
+                        // Связь потеряна (ушел далеко, или ошибка шифрования).
+                        // НЕ ЗАКРЫВАЕМ GATT! Используем встроенный в Android метод реконнекта.
+                        // Он использует кэшированные ключи шифрования ОС.
+                        val success = gatt.connect()
+                        Log.i(TAG, "Попытка фонового реконнекта через gatt.connect(): $success")
+
+                        if (success) {
+                            _state.value = BleState.Connecting
+                        } else {
+                            // Если метод вернул false, GATT мертв. Чистим.
+                            gatt.close()
+                            bluetoothGatt = null
+                            _state.value = BleState.Idle
+                        }
+                    } else {
+                        // Статус 0 (пользователь сам нажал Отключить) или автоконнект выключен
+                        gatt.close()
+                        bluetoothGatt = null
+                        _state.value = BleState.Idle
+                    }
                 }
             }
         }
@@ -135,20 +218,33 @@ class WatchTimeSync private constructor(private val context: Context) {
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.i(TAG, "MTU изменен на: $mtu")
-                gatt.discoverServices()
             } else {
                 Log.e(TAG, "Ошибка изменения MTU: $status")
-                gatt.discoverServices()
             }
         }
 
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.i(TAG, "Сервисы обнаружены")
                 gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
+
+                if (findCharacteristics(gatt)) {
+                    bluetoothGatt = gatt
+                    _state.value = BleState.Connected
+                    enableAutoReconnect()
+
+                    // ★ БЕЗОПАСНЫЙ ЗАПРОС MTU
+                    // Вызываем его после того, как UI обновился и характеристики найдены
+                    gatt.requestMtu(512)
+                } else {
+                    updateError("Сервис или характеристика не найдены")
+                    gatt.disconnect()
+                }
             } else {
                 Log.e(TAG, "Ошибка обнаружения сервисов: $status")
                 gattEvents.trySend(GattEvent.Disconnected(status))
+                updateError("Ошибка обнаружения сервисов")
             }
         }
 
@@ -167,6 +263,24 @@ class WatchTimeSync private constructor(private val context: Context) {
 
     // ==================== Public API ====================
 
+    @SuppressLint("MissingPermission")
+    fun startAutoConnect() {
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+        if (!adapter.isEnabled) return // Если BT выключен, ничего не делаем
+        val savedMac = getSavedMac() ?: return
+
+        _state.value = BleState.Connecting
+
+        // Если старый объект жив, закроем его
+        bluetoothGatt?.close()
+        bluetoothGatt = null
+
+        val device = adapter.getRemoteDevice(savedMac)
+        autoReconnectEnabled = true
+        // Создаем GATT с autoConnect = true. Телефон подключится, когда увидит часы
+        bluetoothGatt = device.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     suspend fun scanAndConnect() {
         try {
@@ -177,22 +291,20 @@ class WatchTimeSync private constructor(private val context: Context) {
 
             val savedMac = getSavedMac()
             if (savedMac != null) {
-                Log.i(TAG, "Найден сохраненный MAC: $savedMac. Фоновое подключение...")
                 _state.value = BleState.Connecting
-
                 try {
                     val device = adapter.getRemoteDevice(savedMac)
-                    val gatt = connectToDevice(device, autoConnect = true)
-                    if (gatt != null) {
-                        if (findCharacteristics(gatt)) {
-                            bluetoothGatt = gatt
-                            _state.value = BleState.Connected
-                            return
-                        }
+                    // ★ autoConnect = false для быстрого прямого подключения!
+                    val gatt = connectToDevice(device, autoConnect = false)
+                    if (gatt != null && findCharacteristics(gatt)) {
+                        bluetoothGatt = gatt
+                        _state.value = BleState.Connected
+                        return
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Фоновое подключение не удалось", e)
+                    Log.w(TAG, "Прямое подключение не удалось", e)
                 }
+                // Если прямое не получилось (например, сменили MAC), чистим и идем сканировать
                 clearMac()
             }
 
@@ -210,6 +322,9 @@ class WatchTimeSync private constructor(private val context: Context) {
 
             bluetoothGatt = gatt
             _state.value = BleState.Connected
+
+            BleForegroundService.start(context)
+            return
 
         } catch (e: CancellationException) {
             throw e
@@ -277,16 +392,22 @@ class WatchTimeSync private constructor(private val context: Context) {
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     fun disconnect() {
+        disableAutoReconnect()
         try {
             bluetoothGatt?.disconnect()
-            bluetoothGatt?.close()
         } catch (e: Exception) {
             Log.e(TAG, "Ошибка отключения", e)
+            bluetoothGatt?.close()
+            bluetoothGatt = null
+            _state.value = BleState.Idle
         } finally {
             bluetoothGatt = null
             targetCharacteristic = null
+            notifyCharacteristic = null
             drainGattEvents()
             _state.value = BleState.Idle
+
+            BleForegroundService.stop(context)
         }
     }
 

@@ -46,6 +46,7 @@ import java.util.Locale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 class MainActivity : ComponentActivity() {
 
@@ -175,7 +176,7 @@ fun WristWatchApp() {
         }
 
         // === Проверка доступа к уведомлениям ===
-        val lifecycleOwner = LocalLifecycleOwner.current
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
         var isNotificationAccessGranted by remember {
             mutableStateOf(isNotificationListenerEnabled(context))
         }

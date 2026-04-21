@@ -13,46 +13,70 @@ class WatchNotificationService : NotificationListenerService() {
         private const val TAG = "WatchNLS"
     }
 
-    private val scope = CoroutineScope(Dispatchers.IO)
-
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        Log.d(TAG, "Новое уведомление получено")
+        // Игнорируем системные и постоянные уведомления (плееры, звонки, VPN)
         if (sbn.isOngoing) return
         val packageName = sbn.packageName
         if (packageName == "android" || packageName == "com.android.systemui") return
 
         val extras = sbn.notification.extras ?: return
+        val appName = getApplicationName(packageName)
 
+        // 1. Пытаемся получить текст из стиля переписки (MessagingStyle)
+        // Используется в WhatsApp, Telegram, SMS и т.д.
         val messages = extras.getParcelableArray("android.messages")
-        Log.d(TAG, messages.contentToString())
-        Log.d(TAG, messages.toString())
         if (messages != null && messages.isNotEmpty()) {
             val lastMessage = messages.last()
             if (lastMessage is android.os.Bundle) {
-                val text = lastMessage.getCharSequence("text")?.toString() ?: return
-                val sender = lastMessage.getCharSequence("sender")?.toString() ?: ""
-                val appName = getApplicationName(packageName)
-                val payload = "$appName: $sender - $text"
-
-                sendToWatch(payload)
-                return
+                val text = lastMessage.getCharSequence("text")?.toString()?.trim() ?: ""
+                val sender = lastMessage.getCharSequence("sender")?.toString()?.trim() ?: ""
+                if (text.isNotEmpty()) {
+                    val payload = if (sender.isNotEmpty()) "$appName: $sender - $text" else "$appName: $text"
+                    sendToWatch(payload)
+                    return
+                }
             }
         }
 
-        val title = extras.getString("android.title") ?: "Уведомление"
-        val text = extras.getCharSequence("android.text")?.toString() ?: ""
+        // 2. Стандартный парсинг (для обычных приложений, почты, соцсетей)
+        val title = extras.getCharSequence("android.title")?.toString()?.trim() ?: appName
+
+        // android.text может быть как String, так и SpannableString
+        var text = extras.getCharSequence("android.text")?.toString()?.trim() ?: ""
+
+        // Если текст пустой, пробуем достать большой текст (развернутое уведомление)
+        if (text.isEmpty()) {
+            text = extras.getCharSequence("android.bigText")?.toString()?.trim() ?: ""
+        }
+
+        // Если и тут пусто, пробуем достать массив строк (InboxStyle - "У вас 3 сообщения...")
+        if (text.isEmpty()) {
+            val textLines = extras.getCharSequenceArray("android.textLines")
+            if (textLines != null && textLines.isNotEmpty()) {
+                text = textLines.last().toString().trim()
+            }
+        }
+
+        // Если после всего текст остался пустым, игнорируем уведомление (например, группа без текста)
         if (text.isEmpty()) return
 
-        val appName = getApplicationName(packageName)
-        val payload = "$appName: $title - $text"
+        val payload = if (title == appName || title.isEmpty()) {
+            "$appName: $text"
+        } else {
+            "$appName: $title - $text"
+        }
+
         sendToWatch(payload)
     }
 
     private fun sendToWatch(payload: String) {
-        Log.d("WatchNLS", "Поймано: $payload")
+        // Ограничиваем длину, чтобы не превысить MTU BLE (оставляем запас от 200 байт)
+        val safePayload = if (payload.length > 150) payload.substring(0, 150) + "..." else payload
+        Log.d(TAG, "Поймано: $safePayload")
+
         val bleSync = WatchTimeSync.getInstance(this)
         CoroutineScope(Dispatchers.IO).launch {
-            bleSync.sendNotificationText(payload)
+            bleSync.sendNotificationText(safePayload)
         }
     }
 
