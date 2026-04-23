@@ -222,14 +222,28 @@ fun WristWatchApp() {
             onClick = {
                 testScope.launch {
                     val bleSync = WatchTimeSync.getInstance(context)
-                    // Отправляем тестовое сообщение с кириллицей
-                    bleSync.sendNotificationText("Тест: Привет с андроида! Проверка кириллицы 12345")
+
+                    // Формируем JSON нового уведомления (как делает WatchNotificationService)
+                    val jsonData = org.json.JSONObject().apply {
+                        put("id", "test_${System.currentTimeMillis()}") // Случайный ID
+                        put("app", "DharmaApp")
+                        put("title", "Тест")
+                        put("txt", "Привет с андроида! Проверка кириллицы 12345")
+                        put("ts", System.currentTimeMillis() / 1000)
+                    }
+
+                    val payload = org.json.JSONObject().apply {
+                        put("t", "n_new") // Тип пакета: новое уведомление
+                        put("d", jsonData)
+                    }
+
+                    bleSync.sendJson(payload.toString())
                 }
             },
             modifier = Modifier.fillMaxWidth().height(48.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)) // Зеленая кнопка
         ) {
-            Text(text = "🧪 Тест: Отправить текст на часы")
+            Text(text = "🧪 Тест: Отправить JSON на часы")
         }
 
         Spacer(modifier = Modifier.height(24.dp))

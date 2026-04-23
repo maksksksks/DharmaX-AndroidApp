@@ -186,32 +186,56 @@ class WatchTimeSync private constructor(private val context: Context) {
                     gatt.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.w(TAG, "GATT отключено (status=$status)")
+                    Log.w(TAG, "GATT отключено (status=$status, reason=${gattErrorToString(status)})")
 
-                    // ★★★ ЛОГИКА MESHTASTIC ★★★
-                    if (autoReconnectEnabled && status != 0) {
-                        // Связь потеряна (ушел далеко, или ошибка шифрования).
-                        // НЕ ЗАКРЫВАЕМ GATT! Используем встроенный в Android метод реконнекта.
-                        // Он использует кэшированные ключи шифрования ОС.
+                    if (autoReconnectEnabled) {
+                        // ★ Пытаемся переподключиться при ЛЮБОМ отключении, если включён автоконнект
+                        // Статус 0 (успех) тоже может быть "пользователь отошёл", а не "нажал отключить"
+
+                        val device = gatt.device
+                        if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                            Log.w(TAG, "⚠ Устройство не в состоянии BOND_BONDED, автоконнект может не сработать")
+                            // Опционально: запустить сканирование вместо autoConnect
+                        }
+
+                        // ★ Используем gatt.connect() для восстановления сессии с кэшированными ключами
                         val success = gatt.connect()
-                        Log.i(TAG, "Попытка фонового реконнекта через gatt.connect(): $success")
+                        Log.i(TAG, "Попытка реконнекта: gatt.connect() = $success")
 
-                        if (success) {
-                            _state.value = BleState.Connecting
-                        } else {
-                            // Если метод вернул false, GATT мертв. Чистим.
+                        if (!success) {
+                            // Если connect() вернул false — GATT-объект мёртв, создаём новый
                             gatt.close()
                             bluetoothGatt = null
-                            _state.value = BleState.Idle
+                            scope.launch {
+                                delay(1000)
+                                startAutoConnect() // Пересоздаём с autoConnect=true
+                            }
+                        } else {
+                            _state.value = BleState.Connecting
                         }
                     } else {
-                        // Статус 0 (пользователь сам нажал Отключить) или автоконнект выключен
+                        // Пользователь явно отключился — чистим
                         gatt.close()
                         bluetoothGatt = null
                         _state.value = BleState.Idle
                     }
                 }
             }
+        }
+
+        // ★ Хелпер для логирования кодов ошибок
+        private fun gattErrorToString(status: Int): String = when (status) {
+            BluetoothGatt.GATT_SUCCESS -> "SUCCESS"
+            0x01 -> "INVALID_HANDLE"
+            0x02 -> "READ_NOT_PERMITTED"
+            0x03 -> "WRITE_NOT_PERMITTED"
+            0x05 -> "AUTHENTICATION_FAILURE" // ← Частая причина повторного PIN!
+            0x08 -> "CONNECTION_TIMEOUT"
+            0x13 -> "UNLIKELY_ERROR"
+            0x101 -> "GATT_CONN_TERMINATE_PEER"
+            0x102 -> "GATT_CONN_TERMINATE_LOCAL"
+            0x103 -> "GATT_CONN_CANCEL"
+            else -> "UNKNOWN($status)"
         }
 
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -266,19 +290,28 @@ class WatchTimeSync private constructor(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startAutoConnect() {
         val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
-        if (!adapter.isEnabled) return // Если BT выключен, ничего не делаем
+        if (!adapter.isEnabled) return
         val savedMac = getSavedMac() ?: return
 
         _state.value = BleState.Connecting
-
-        // Если старый объект жив, закроем его
         bluetoothGatt?.close()
         bluetoothGatt = null
 
         val device = adapter.getRemoteDevice(savedMac)
         autoReconnectEnabled = true
-        // Создаем GATT с autoConnect = true. Телефон подключится, когда увидит часы
+
+        // Создаём GATT с autoConnect=true
         bluetoothGatt = device.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+        // ★ Фоллбэк: если за 45 секунд не подключилось — пробуем прямое подключение
+        scope.launch {
+            delay(45_000)
+            if (autoReconnectEnabled && _state.value is BleState.Connecting) {
+                Log.w(TAG, "⏱ Таймаут автоконнекта, пробуем прямое подключение...")
+                bluetoothGatt?.close()
+                bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            }
+        }
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -335,25 +368,33 @@ class WatchTimeSync private constructor(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun sendNotificationText(text: String): Unit = writeMutex.withLock {
-        val gatt = bluetoothGatt ?: return
-        val characteristic = notifyCharacteristic ?: return
+    suspend fun sendJson(jsonString: String): Unit = writeMutex.withLock {
+        val gatt = bluetoothGatt
+        val characteristic = notifyCharacteristic
+
+        if (gatt == null || characteristic == null) {
+            Log.e(TAG, "НЕ УДАЛОСЬ ОТПРАВИТЬ JSON: BLE не подключен")
+            return
+        }
 
         try {
-            var safeString = text
-            while (safeString.toByteArray(Charsets.UTF_8).size > 200) {
-                safeString = safeString.dropLast(1)
+            val bytes = jsonString.toByteArray(Charsets.UTF_8)
+
+            // Так как мы ограничили длину полей на этапе сбора JSON,
+            // размер пакета должен быть около 150-200 байт.
+            // Если вдруг он больше MTU, мы просто логируем ошибку,
+            // но НЕ обрезаем байты, чтобы не сломать скобки JSON!
+            if (bytes.size > 200) {
+                Log.e(TAG, "JSON слишком большой (${bytes.size} байт). Уменьшите лимиты в WatchNotificationService!")
+                // Можно либо не отправлять, либо отправить (если вы уверены, что MTU 512 работает стабильно)
+                // Пока оставим отправку, так как запрос MTU 512 у вас есть
             }
-            val bytes = safeString.toByteArray(Charsets.UTF_8)
 
             val success = writeCharacteristic(gatt, characteristic, bytes)
-            if (success) {
-                Log.i(TAG, "Текст отправлен на часы: $safeString")
-            } else {
-                Log.e(TAG, "Ошибка отправки текста")
-            }
+            if (!success) Log.e(TAG, "Ошибка записи JSON в характеристику")
+
         } catch (e: Exception) {
-            Log.e(TAG, "Исключение при отправке текста", e)
+            Log.e(TAG, "Исключение при отправке JSON", e)
         }
     }
 
