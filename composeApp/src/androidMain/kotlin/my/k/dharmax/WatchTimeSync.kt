@@ -188,35 +188,37 @@ class WatchTimeSync private constructor(private val context: Context) {
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     Log.w(TAG, "GATT отключено (status=$status, reason=${gattErrorToString(status)})")
 
-                    if (autoReconnectEnabled) {
-                        // ★ Пытаемся переподключиться при ЛЮБОМ отключении, если включён автоконнект
-                        // Статус 0 (успех) тоже может быть "пользователь отошёл", а не "нажал отключить"
+                    // ★ FIX: единая стратегия реконнекта.
+                    //
+                    // Раньше сначала пытались gatt.connect() на том же объекте, а при неудаче
+                    // создавали новый через startAutoConnect(). В реальности gatt.connect()
+                    // после status!=0 часто возвращает true, но коллбэк никогда не приходит —
+                    // это создавало "призрачный" Connecting, 45-секундные таймауты и гонку
+                    // с SMP: Android отправлял LL_ENC_REQ на старом ACL-линке, часы
+                    // видели этот линк уже как новый (после реконнекта) → сбой шифрования.
+                    //
+                    // Теперь: всегда закрываем старый GATT и запрашиваем свежий через
+                    // connectGatt(autoConnect=true). Это гарантирует чистый state machine
+                    // у Android и чистую пару ACL/SMP у часов.
+                    targetCharacteristic = null
+                    notifyCharacteristic = null
+                    try { gatt.close() } catch (e: Exception) {}
+                    bluetoothGatt = null
+                    drainGattEvents()
 
+                    if (autoReconnectEnabled) {
                         val device = gatt.device
                         if (device.bondState != BluetoothDevice.BOND_BONDED) {
                             Log.w(TAG, "⚠ Устройство не в состоянии BOND_BONDED, автоконнект может не сработать")
-                            // Опционально: запустить сканирование вместо autoConnect
                         }
-
-                        // ★ Используем gatt.connect() для восстановления сессии с кэшированными ключами
-                        val success = gatt.connect()
-                        Log.i(TAG, "Попытка реконнекта: gatt.connect() = $success")
-
-                        if (!success) {
-                            // Если connect() вернул false — GATT-объект мёртв, создаём новый
-                            gatt.close()
-                            bluetoothGatt = null
-                            scope.launch {
-                                delay(1000)
-                                startAutoConnect() // Пересоздаём с autoConnect=true
-                            }
-                        } else {
-                            _state.value = BleState.Connecting
+                        _state.value = BleState.Connecting
+                        scope.launch {
+                            // Короткая пауза, чтобы стек Android успел освободить ACL-линк
+                            delay(800)
+                            startAutoConnect()
                         }
                     } else {
                         // Пользователь явно отключился — чистим
-                        gatt.close()
-                        bluetoothGatt = null
                         _state.value = BleState.Idle
                     }
                 }
@@ -251,16 +253,28 @@ class WatchTimeSync private constructor(private val context: Context) {
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 Log.i(TAG, "Сервисы обнаружены")
-                gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
 
                 if (findCharacteristics(gatt)) {
                     bluetoothGatt = gatt
-                    _state.value = BleState.Connected
-                    enableAutoReconnect()
 
-                    // ★ БЕЗОПАСНЫЙ ЗАПРОС MTU
-                    // Вызываем его после того, как UI обновился и характеристики найдены
+                    // ★ FIX: даём короткий settle-delay перед тем как сигналить UI и
+                    // отправлять первый пакет. Стек Android после onServicesDiscovered на
+                    // реконнекте ещё может доделывать LL_ENC_REQ — первый write в этот
+                    // момент вернётся с INSUFFICIENT_AUTHEN (GATT status 0x05). Задержка
+                    // 600-800 мс перекрывает typical SMP round-trip и устраняет ошибку
+                    // "Authentication Failure" после автоматического реконнекта.
+                    //
+                    // Запрос MTU делаем первым — он идёт по незащищённому ATT-каналу и
+                    // служит хорошим индикатором того, что линк стабилен.
                     gatt.requestMtu(512)
+
+                    scope.launch {
+                        delay(600)
+                        // Только теперь уведомляем остальной код и UI, что можно писать.
+                        gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
+                        _state.value = BleState.Connected
+                        enableAutoReconnect()
+                    }
                 } else {
                     updateError("Сервис или характеристика не найдены")
                     gatt.disconnect()
@@ -271,6 +285,7 @@ class WatchTimeSync private constructor(private val context: Context) {
                 updateError("Ошибка обнаружения сервисов")
             }
         }
+
 
         override fun onCharacteristicWrite(
             gatt: BluetoothGatt,

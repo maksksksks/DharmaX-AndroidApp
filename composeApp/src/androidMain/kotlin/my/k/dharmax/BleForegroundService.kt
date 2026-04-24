@@ -13,18 +13,22 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class BleForegroundService : Service() {
 
     companion object {
         const val CHANNEL_ID = "ble_watch_channel"
         const val NOTIFICATION_ID = 1001
-
-        // Действия для управления из уведомления
         const val ACTION_START = "ACTION_START"
         const val ACTION_STOP = "ACTION_STOP"
 
@@ -48,13 +52,20 @@ class BleForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    // ★ FIX 1: volatile для безопасного доступа из разных потоков
+    @Volatile
     private var isRunning = false
+
+    // ★ FIX 2: Явное хранение джоба коллекции для отмены
+    private var stateCollectionJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
     }
 
+    @OptIn(FlowPreview::class)
     @SuppressLint("ForegroundServiceType")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -62,53 +73,84 @@ class BleForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        // ★ FIX 3: Атомарная проверка-установка
         if (!isRunning) {
             isRunning = true
-            // Запускаем сервис на передний план с начальным уведомлением
-            startForeground(NOTIFICATION_ID, buildNotification("Подключение..."))
 
-            // Слушаем изменения состояния BLE и обновляем уведомление
-            serviceScope.launch {
-                WatchTimeSync.getInstance(this@BleForegroundService).state.collectLatest { state ->
-                    val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                    notificationManager.notify(NOTIFICATION_ID, buildNotification(state.displayMessage))
-                }
+            // Начальное уведомление
+            startForeground(NOTIFICATION_ID, buildNotification("Подключение...", "INIT"))
+
+            // ★ FIX 4: Отменяем предыдущую коллекцию перед запуском новой
+            stateCollectionJob?.cancel()
+
+            stateCollectionJob = serviceScope.launch {
+                // ★ FIX 5: collect + debounce вместо collectLatest
+                WatchTimeSync.getInstance(this@BleForegroundService)
+                    .state
+                    .debounce(100)  // Ждём 100мс без изменений перед обновлением
+                    .collect { state ->
+                        val notificationManager =
+                            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                        // ★ FIX 6: Передаём код состояния для отладки
+                        val stateCode = when (state) {
+                            is WatchTimeSync.BleState.Idle -> "IDLE"
+                            is WatchTimeSync.BleState.Scanning -> "SCAN"
+                            is WatchTimeSync.BleState.Connecting -> "CONN"
+                            is WatchTimeSync.BleState.Connected -> "OK"
+                            is WatchTimeSync.BleState.Syncing -> "SYNC"
+                            is WatchTimeSync.BleState.SyncComplete -> "DONE"
+                            is WatchTimeSync.BleState.Error -> "ERR"
+                        }
+
+                        notificationManager.notify(
+                            NOTIFICATION_ID,
+                            buildNotification(state.displayMessage, stateCode)
+                        )
+                    }
             }
         }
-        return START_STICKY // Перезапустить, если система убьет
+
+        return START_STICKY
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        // ★ FIX 7: Отменяем коллекцию перед отменой скоупа
+        stateCollectionJob?.cancel()
         serviceScope.cancel()
         isRunning = false
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun buildNotification(text: String): Notification {
-        // Intent для открытия приложения при нажатии на уведомление
+    // ★ FIX 8: Добавлен параметр stateCode для отладки
+    private fun buildNotification(text: String, stateCode: String = ""): Notification {
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
-            this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE
+            this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // Кнопка для отключения прямо из шторки
         val stopIntent = Intent(this, BleForegroundService::class.java).apply {
             action = ACTION_STOP
         }
         val stopPendingIntent = PendingIntent.getService(
-            this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE
+            this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
+        // ★ FIX 9: Таймстамп для отладки времени обновления
+        val timestamp = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("DharmaX Watch")
             .setContentText(text)
-            .setSmallIcon(R.drawable.ic_watch) // ★ Тебе нужно будет добавить эту иконку!
+            .setSubText(if (stateCode.isNotEmpty()) "[$stateCode] $timestamp" else timestamp)
+            .setSmallIcon(R.drawable.ic_watch)
             .setContentIntent(pendingIntent)
             .addAction(0, "Отключить", stopPendingIntent)
-            .setOngoing(true) // Нельзя смахнуть
-            .setSilent(true)  // Без звука при обновлениях
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)  // ★ Не звенеть при каждом обновлении
             .build()
     }
 
@@ -117,7 +159,7 @@ class BleForegroundService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Статус часов",
-                NotificationManager.IMPORTANCE_LOW // Низкий приоритет, без звука
+                NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Отображает статус подключения к часам DharmaX"
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC

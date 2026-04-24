@@ -78,6 +78,7 @@ fun WristWatchApp() {
     val scope = rememberCoroutineScope()
 
     // === Разрешения ===
+    val permissionsRequested = remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
@@ -87,8 +88,18 @@ fun WristWatchApp() {
     }
 
     LaunchedEffect(Unit) {
+        if (!permissionsRequested.value) {
+            permissionsRequested.value = true
+            permissionLauncher.launch(BlePermissions.getRequiredPermissions())
+        }
+    }
+
+    LaunchedEffect(Unit) {
         permissionLauncher.launch(BlePermissions.getRequiredPermissions())
     }
+
+    val isConnected = bleState is WatchTimeSync.BleState.Connected ||
+            bleState is WatchTimeSync.BleState.SyncComplete
 
     // === UI ===
     Column(
@@ -120,11 +131,10 @@ fun WristWatchApp() {
         Spacer(modifier = Modifier.height(32.dp))
 
         // Кнопка: Подключить / Переподключить
-        // Кнопка: Подключить / Переподключить
         Button(
             onClick = {
                 scope.launch {
-                    if (watchSync.isConnected) {
+                    if (isConnected) {
                         watchSync.disconnect()
                         delay(300)
                     }
@@ -146,7 +156,7 @@ fun WristWatchApp() {
         // Кнопка: Синхронизировать время
         Button(
             onClick = { scope.launch { watchSync.syncTime() } },
-            enabled = watchSync.isConnected,
+            enabled = isConnected,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),
@@ -166,8 +176,7 @@ fun WristWatchApp() {
                 // ★ ОСТАНАВЛИВАЕМ ФОНОВЫЙ СЕРВИС
                 BleForegroundService.stop(context)
             },
-            enabled = bleState !is WatchTimeSync.BleState.Idle &&
-                    bleState !is WatchTimeSync.BleState.Scanning,
+            enabled = isConnected || bleState is WatchTimeSync.BleState.Error,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
@@ -226,9 +235,9 @@ fun WristWatchApp() {
                     // Формируем JSON нового уведомления (как делает WatchNotificationService)
                     val jsonData = org.json.JSONObject().apply {
                         put("id", "test_${System.currentTimeMillis()}") // Случайный ID
-                        put("app", "DharmaApp")
+                        put("app", "DharmaX")
                         put("title", "Тест")
-                        put("txt", "Привет с андроида! Проверка кириллицы 12345")
+                        put("txt", "Проверка связи 12345")
                         put("ts", System.currentTimeMillis() / 1000)
                     }
 
