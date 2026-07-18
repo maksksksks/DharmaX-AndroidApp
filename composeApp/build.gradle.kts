@@ -19,6 +19,8 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.androidx.activity.compose)
+            implementation(libs.androidx.material.icons.extended)
+            implementation(libs.androidx.material.icons.core)
         }
         commonMain.dependencies {
             implementation(libs.compose.runtime)

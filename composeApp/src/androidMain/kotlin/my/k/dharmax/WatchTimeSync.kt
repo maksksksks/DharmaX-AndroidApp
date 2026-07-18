@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
@@ -17,6 +18,8 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.annotation.RequiresPermission
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.intl.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,6 +40,8 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.text.SimpleDateFormat
+import java.util.Date
 
 class WatchTimeSync private constructor(private val context: Context) {
 
@@ -53,6 +59,9 @@ class WatchTimeSync private constructor(private val context: Context) {
         val SERVICE_UUID: UUID = UUID.fromString("00001234-0000-1000-8000-00805f9b34fb")
         val CHAR_UUID: UUID = UUID.fromString("00005678-0000-1000-8000-00805f9b34fb")
         val CHAR_UUID_NOTIFY: UUID = UUID.fromString("00005679-0000-1000-8000-00805f9b34fb")
+        val CHAR_UUID_ACTION: UUID = UUID.fromString("00005680-0000-1000-8000-00805f9b34fb") // кнопки
+        val CHAR_UUID_LOGS: UUID = UUID.fromString("00005681-0000-1000-8000-00805f9b34fb")  // ★ НОВОЕ: логи
+
         const val DEVICE_NAME = "DharmaX"
 
         private const val SCAN_TIMEOUT_MS = 10_000L
@@ -122,6 +131,39 @@ class WatchTimeSync private constructor(private val context: Context) {
     private var bluetoothGatt: BluetoothGatt? = null
     private var targetCharacteristic: BluetoothGattCharacteristic? = null
     private var notifyCharacteristic: BluetoothGattCharacteristic? = null
+
+    private var logCharacteristic: BluetoothGattCharacteristic? = null
+    private val _logEntries = MutableStateFlow<List<LogEntry>>(emptyList())
+    val logEntries: StateFlow<List<LogEntry>> = _logEntries.asStateFlow()
+
+    // ★ Структура для представления лога в UI:
+    data class LogEntry(
+        val timestamp: Long,
+        val level: LogLevel,
+        val tag: String,
+        val message: String,
+        val rawTimestamp: Long = System.currentTimeMillis(),
+        val uniqueId: Long = System.nanoTime() + (logEntryCounter.getAndIncrement() shl 20)
+    ) {
+        companion object {
+            private val logEntryCounter = java.util.concurrent.atomic.AtomicLong(0)
+        }
+
+        val displayTime: String
+            get() = SimpleDateFormat("HH:mm:ss.SSS")
+                .format(Date(rawTimestamp))
+    }
+
+    enum class LogLevel(val code: Int, val label: String, val color: Color) {
+        ERROR(0, "E", Color(0xFFD32F2F)),   // красный
+        WARN(1, "W", Color(0xFFFF9800)),    // оранжевый
+        INFO(2, "I", Color(0xFF388E3C)),    // зелёный
+        DEBUG(3, "D", Color(0xFF9E9E9E));   // серый
+
+        companion object {
+            fun fromCode(code: Int) = entries.find { it.code == code } ?: INFO
+        }
+    }
     private val gattEvents = Channel<GattEvent>(Channel.UNLIMITED)
     private val writeMutex = Mutex()
 
@@ -249,28 +291,74 @@ class WatchTimeSync private constructor(private val context: Context) {
             }
         }
 
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            if (descriptor.uuid == UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    Log.i(TAG, "✅ CCCD записан УСПЕШНО! Уведомления включены.")
+                } else {
+                    Log.e(TAG, "❌ Ошибка записи CCCD: status=$status")
+                    when (status) {
+                        BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ->
+                            Log.e(TAG, "   → Требуется аутентификация (сопряжение)")
+                        BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ->
+                            Log.e(TAG, "   → Требуется шифрование")
+                        else -> Log.e(TAG, "   → Неизвестная ошибка")
+                    }
+                }
+            }
+        }
+
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.i(TAG, "Сервисы обнаружены")
+                Log.i(TAG, "✅ Сервисы обнаружены")
 
                 if (findCharacteristics(gatt)) {
                     bluetoothGatt = gatt
-
-                    // ★ FIX: даём короткий settle-delay перед тем как сигналить UI и
-                    // отправлять первый пакет. Стек Android после onServicesDiscovered на
-                    // реконнекте ещё может доделывать LL_ENC_REQ — первый write в этот
-                    // момент вернётся с INSUFFICIENT_AUTHEN (GATT status 0x05). Задержка
-                    // 600-800 мс перекрывает typical SMP round-trip и устраняет ошибку
-                    // "Authentication Failure" после автоматического реконнекта.
-                    //
-                    // Запрос MTU делаем первым — он идёт по незащищённому ATT-каналу и
-                    // служит хорошим индикатором того, что линк стабилен.
                     gatt.requestMtu(512)
 
                     scope.launch {
                         delay(600)
-                        // Только теперь уведомляем остальной код и UI, что можно писать.
+
+                        // ★ Включаем уведомления для логов
+                        logCharacteristic?.let { chr ->
+                            Log.i(TAG, "📡 Попытка включить уведомления для логов...")
+                            if (gatt.setCharacteristicNotification(chr, true)) {
+                                Log.i(TAG, "✅ setCharacteristicNotification вернул true")
+
+                                // Ищем CCCD дескриптор
+                                val cccdDescriptor = chr.descriptors.find {
+                                    it.uuid == UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+                                }
+
+                                if (cccdDescriptor != null) {
+                                    Log.i(TAG, "✅ CCCD дескриптор найден: ${cccdDescriptor.uuid}")
+                                    cccdDescriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+
+                                    val writeSuccess = gatt.writeDescriptor(cccdDescriptor)
+                                    Log.i(TAG, "📝 writeDescriptor вернул: $writeSuccess")
+
+                                    if (writeSuccess) {
+                                        Log.i(TAG, "🎉 Подписка на логи УСПЕШНО активирована")
+                                    } else {
+                                        Log.e(TAG, "❌ Ошибка записи в CCCD дескриптор")
+                                    }
+                                } else {
+                                    Log.e(TAG, "❌ CCCD дескриптор НЕ найден!")
+                                    Log.e(TAG, "   Доступные дескрипторы:")
+                                    chr.descriptors.forEach { desc ->
+                                        Log.e(TAG, "   - ${desc.uuid}")
+                                    }
+                                }
+                            } else {
+                                Log.e(TAG, "❌ setCharacteristicNotification вернул false")
+                            }
+                        } ?: Log.e(TAG, "❌ logCharacteristic = null")
+
                         gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
                         _state.value = BleState.Connected
                         enableAutoReconnect()
@@ -298,6 +386,83 @@ class WatchTimeSync private constructor(private val context: Context) {
                 gattEvents.trySend(GattEvent.WriteResult(success))
             }
         }
+
+
+        // Добавляем новый метод в gattCallback:
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            // ★ Обработка логов
+            if (characteristic.uuid == CHAR_UUID_LOGS) {
+                Log.d(TAG, "📥 Получены данные логов: ${characteristic.value.size} байт")
+                Log.d(TAG, "   Hex: ${characteristic.value.joinToString(" ") { "%02X".format(it) }}")
+                parseAndAddLog(characteristic.value)
+                return
+            }
+
+            // ★ Обработка уведомлений (существующий код)
+            if (characteristic.uuid == CHAR_UUID_NOTIFY) {
+                // ... ваш существующий код парсинга уведомлений ...
+                return
+            }
+        }
+
+        // ★ Метод парсинга бинарного пакета лога:
+        private fun parseAndAddLog(data: ByteArray?) {
+            if (data == null || data.size < 6) {  // минимум: 1B level + 4B ts + 1B string
+                Log.w(TAG, "Log packet too short: ${data?.size ?: 0}")
+                return
+            }
+
+            try {
+                // Формат: [1B level][4B timestamp_ms LE][string "TAG:msg\0"]
+                val levelCode = data[0].toInt() and 0xFF
+                val timestampMs = ByteBuffer.wrap(data, 1, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .int
+                    .toLong()
+
+                // Строка начинается с 5-го байта, ищем разделитель ":"
+                val stringStart = 5
+                val fullString = String(data, stringStart, data.size - stringStart, Charsets.UTF_8)
+                    .trimEnd('\u0000', ' ', '\n', '\r')
+
+                // Разделяем TAG и сообщение по первому ":"
+                val colonIndex = fullString.indexOf(':')
+                val (tag, message) = if (colonIndex > 0) {
+                    fullString.substring(0, colonIndex) to fullString.substring(colonIndex + 1)
+                } else {
+                    "APP" to fullString
+                }
+
+                val entry = LogEntry(
+                    timestamp = timestampMs,
+                    level = LogLevel.fromCode(levelCode),
+                    tag = tag.take(12),  // ограничиваем длину тега
+                    message = message,
+                    rawTimestamp = System.currentTimeMillis()
+                )
+
+                // Добавляем в начало списка (новые сверху), ограничиваем до 200 записей
+                _logEntries.update { current ->
+                    (listOf(entry) + current).take(200)
+                }
+
+                // Опционально: лог в Logcat для отладки
+                Log.d("WatchLog", "[${entry.level.label}] ${entry.tag}: ${entry.message}")
+
+            } catch (e: Exception) {
+                Log.e(TAG, "Error parsing log packet", e)
+            }
+        }
+
+
+    }
+
+    fun clearLogs() {
+        _logEntries.value = emptyList()
     }
 
     // ==================== Public API ====================
@@ -558,10 +723,12 @@ class WatchTimeSync private constructor(private val context: Context) {
             }
 
         targetCharacteristic = service.getCharacteristic(CHAR_UUID)
-        notifyCharacteristic = service.getCharacteristic(CHAR_UUID_NOTIFY) // ★ НОВОЕ
+        notifyCharacteristic = service.getCharacteristic(CHAR_UUID_NOTIFY)
+        logCharacteristic = service.getCharacteristic(CHAR_UUID_LOGS)
 
         if (targetCharacteristic == null) Log.e(TAG, "Характеристика времени не найдена")
         if (notifyCharacteristic == null) Log.e(TAG, "Характеристика уведомлений не найдена")
+        if (logCharacteristic == null) Log.w(TAG, "Характеристика логов не найдена")
 
         return targetCharacteristic != null && notifyCharacteristic != null
     }
