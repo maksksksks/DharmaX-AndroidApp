@@ -1,0 +1,2402 @@
+===== ./ble/BleForegroundService.kt =====
+package my.k.dharmax.ble
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.launch
+import my.k.dharmax.R
+import my.k.dharmax.notifications.NotificationActionReceiver
+import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SEND_TEST
+import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SYNC_TIME
+import my.k.dharmax.ui.MainActivity
+
+class BleForegroundService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "ble_watch_channel"
+        const val NOTIFICATION_ID = 1001
+        const val ACTION_START = "ACTION_START"
+        const val ACTION_STOP = "ACTION_STOP"
+
+        fun start(context: Context) {
+            val intent = Intent(context, BleForegroundService::class.java).apply { action = ACTION_START }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, BleForegroundService::class.java).apply { action = ACTION_STOP })
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var actionReceiver: NotificationActionReceiver? = null
+
+    @Volatile
+    private var isRunning = false
+    private var stateCollectionJob: Job? = null
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+
+        val filter = IntentFilter().apply {
+            addAction(ACTION_SYNC_TIME)
+            addAction(ACTION_SEND_TEST)
+        }
+        actionReceiver = NotificationActionReceiver()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(actionReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(actionReceiver, filter)
+        }
+        Log.d("BleService", "Receiver registered")
+    }
+
+    @OptIn(FlowPreview::class)
+    @SuppressLint("ForegroundServiceType")
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_SYNC_TIME, ACTION_SEND_TEST -> return START_STICKY // уже обработано в NotificationActionReceiver
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+
+        if (!isRunning) {
+            isRunning = true
+            startForeground(NOTIFICATION_ID, buildNotification("Подключение...", isConnected = false))
+
+            stateCollectionJob?.cancel()
+            stateCollectionJob = serviceScope.launch {
+                WatchTimeSync.getInstance(this@BleForegroundService)
+                    .state
+                    .debounce(100)
+                    .collect { state ->
+                        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        val isConnected = state is WatchTimeSync.BleState.Connected ||
+                                state is WatchTimeSync.BleState.SyncComplete ||
+                                state is WatchTimeSync.BleState.Syncing
+                        manager.notify(NOTIFICATION_ID, buildNotification(state.displayMessage, isConnected))
+                    }
+            }
+        }
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        actionReceiver?.let {
+            try {
+                unregisterReceiver(it)
+                Log.d("BleService", "Receiver unregistered")
+            } catch (e: IllegalArgumentException) {
+                Log.w("BleService", "Receiver already unregistered", e)
+            }
+        }
+        actionReceiver = null
+        stateCollectionJob?.cancel()
+        serviceScope.cancel()
+        isRunning = false
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun buildNotification(text: String, isConnected: Boolean): Notification {
+        val contentIntent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, BleForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val syncIntent = PendingIntent.getBroadcast(
+            this, 2,
+            Intent(this, NotificationActionReceiver::class.java).apply {
+                action = ACTION_SYNC_TIME
+                setPackage(packageName)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val testIntent = PendingIntent.getBroadcast(
+            this, 3,
+            Intent(this, NotificationActionReceiver::class.java).apply {
+                action = ACTION_SEND_TEST
+                setPackage(packageName)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("DharmaX")
+            .setContentText(text)
+            .setSmallIcon(R.drawable.ic_watch)
+            .setContentIntent(contentIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_menu_recent_history, "Отключить", stopIntent)
+
+        if (isConnected) {
+            builder.addAction(android.R.drawable.ic_menu_recent_history, "Время", syncIntent)
+            builder.addAction(android.R.drawable.ic_menu_recent_history, "Тест", testIntent)
+        }
+
+        return builder.build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(CHANNEL_ID, "Статус часов", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Отображает статус подключения к часам DharmaX"
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
+        }
+    }
+}
+
+===== ./ble/WatchTimeSync.kt =====
+package my.k.dharmax.ble
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.util.Log
+import androidx.annotation.RequiresPermission
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+
+/**
+ * Центральный BLE-менеджер связи с часами DharmaX.
+ *
+ * Отвечает ТОЛЬКО за транспорт (сканирование/подключение/запись/подписки/
+ * реконнект). Сборка самих JSON-пакетов вынесена в [BleProtocol];
+ * интеграции с плеером и статусом телефона живут отдельно
+ * ([my.k.dharmax.media.MediaControlHandler], [my.k.dharmax.phone.PhoneStatusProvider])
+ * и используют этот класс только через его публичный API.
+ */
+class WatchTimeSync private constructor(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var autoReconnectEnabled = false
+    private var isReceiverRegistered = false
+    private var isBluetoothOn = true
+
+    companion object {
+        private const val TAG = "WatchTimeSync"
+
+        private const val SCAN_TIMEOUT_MS = 10_000L
+        private const val CONNECT_TIMEOUT_MS = 15_000L
+        private const val WRITE_TIMEOUT_MS = 3_000L
+
+        private const val PREFS_NAME = "ble_prefs"
+        private const val KEY_MAC_ADDRESS = "device_mac"
+
+        @SuppressLint("StaticFieldLeak")
+        @Volatile
+        private var INSTANCE: WatchTimeSync? = null
+
+        fun getInstance(context: Context): WatchTimeSync {
+            return INSTANCE ?: synchronized(this) {
+                val instance = WatchTimeSync(context.applicationContext)
+                INSTANCE = instance
+                instance
+            }
+        }
+    }
+
+    sealed class BleState {
+        object Idle : BleState()
+        object Scanning : BleState()
+        object Connecting : BleState()
+        object Connected : BleState()
+        object Syncing : BleState()
+        object SyncComplete : BleState()
+        data class Error(val message: String) : BleState()
+
+        val displayMessage: String
+            get() = when (this) {
+                Idle -> "Ожидание"
+                Scanning -> "Поиск часов..."
+                Connecting -> "Подключение..."
+                Connected -> "Подключено"
+                Syncing -> "Отправка времени..."
+                SyncComplete -> "Время синхронизировано"
+                is Error -> message
+            }
+
+        val connectButtonText: String
+            get() = when (this) {
+                Idle -> "Найти часы"
+                is Error -> "Попробовать снова"
+                Scanning -> "Поиск..."
+                Connecting -> "Подключение..."
+                Connected -> "Переподключить"
+                Syncing -> "Отправка..."
+                SyncComplete -> "Готово"
+            }
+
+        val isActive: Boolean
+            get() = this is Scanning || this is Connecting || this is Syncing
+    }
+
+    private sealed interface GattEvent {
+        data class ServicesDiscovered(val gatt: BluetoothGatt) : GattEvent
+        data class Disconnected(val status: Int) : GattEvent
+        data class WriteResult(val success: Boolean) : GattEvent
+
+        data class DescriptorWritten(val success: Boolean) : GattEvent
+    }
+
+    enum class LogLevel(val code: Int, val label: String) {
+        ERROR(0, "E"),
+        WARN(1, "W"),
+        INFO(2, "I"),
+        DEBUG(3, "D");
+
+        companion object {
+            fun fromCode(code: Int) = entries.find { it.code == code } ?: INFO
+        }
+    }
+
+    data class LogEntry(
+        val level: LogLevel,
+        val tag: String,
+        val message: String,
+        val rawTimestamp: Long = System.currentTimeMillis(),
+        val uniqueId: Long = System.nanoTime() + (logEntryCounter.getAndIncrement() shl 20),
+    ) {
+        companion object {
+            private val logEntryCounter = AtomicLong(0)
+        }
+
+        val displayTime: String
+            get() = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date(rawTimestamp))
+    }
+
+    private val _state = MutableStateFlow<BleState>(BleState.Idle)
+    val state: StateFlow<BleState> = _state.asStateFlow()
+
+    private val _logEntries = MutableStateFlow<List<LogEntry>>(emptyList())
+    val logEntries: StateFlow<List<LogEntry>> = _logEntries.asStateFlow()
+
+    // Байтовые команды "часы -> телефон" на CHAR_ACTION (авто-яркость, плеер и т.д.).
+    private val _actionEvents = MutableSharedFlow<Int>(extraBufferCapacity = 16)
+    val actionEvents: SharedFlow<Int> = _actionEvents.asSharedFlow()
+
+    private var bluetoothGatt: BluetoothGatt? = null
+    private var timeCharacteristic: BluetoothGattCharacteristic? = null
+    private var notifyCharacteristic: BluetoothGattCharacteristic? = null
+    private var actionCharacteristic: BluetoothGattCharacteristic? = null
+    private var logCharacteristic: BluetoothGattCharacteristic? = null
+
+    private val gattEvents = Channel<GattEvent>(Channel.UNLIMITED)
+    private val writeMutex = Mutex()
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                    BluetoothAdapter.STATE_OFF -> {
+                        isBluetoothOn = false
+                        bluetoothGatt?.close()
+                        bluetoothGatt = null
+                    }
+                    BluetoothAdapter.STATE_ON -> {
+                        isBluetoothOn = true
+                        if (autoReconnectEnabled) {
+                            scope.launch {
+                                delay(1500)
+                                startAutoConnect()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enableAutoReconnect() {
+        autoReconnectEnabled = true
+        if (!isReceiverRegistered) {
+            context.registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+            isReceiverRegistered = true
+        }
+    }
+
+    private fun disableAutoReconnect() {
+        autoReconnectEnabled = false
+        if (isReceiverRegistered) {
+            try {
+                context.unregisterReceiver(bluetoothStateReceiver)
+            } catch (_: Exception) {
+            }
+            isReceiverRegistered = false
+        }
+    }
+
+    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val gattCallback = object : BluetoothGattCallback() {
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    saveMac(gatt.device.address)
+                    Log.i(TAG, "GATT подключено, обнаруживаем сервисы...")
+                    gatt.discoverServices()
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    Log.w(TAG, "GATT отключено (status=$status, reason=${gattErrorToString(status)})")
+
+                    // Единая стратегия реконнекта: всегда закрываем старый GATT и
+                    // запрашиваем новый через connectGatt(autoConnect=true) — иначе
+                    // Android иногда "теряет" коллбэк после ошибок шифрования и
+                    // создаёт гонку между старым ACL-линком и новым сопряжением.
+                    timeCharacteristic = null
+                    notifyCharacteristic = null
+                    actionCharacteristic = null
+                    logCharacteristic = null
+                    try {
+                        gatt.close()
+                    } catch (_: Exception) {
+                    }
+                    bluetoothGatt = null
+                    drainGattEvents()
+
+                    if (autoReconnectEnabled) {
+                        _state.value = BleState.Connecting
+                        scope.launch {
+                            delay(800)
+                            startAutoConnect()
+                        }
+                    } else {
+                        _state.value = BleState.Idle
+                    }
+                }
+            }
+        }
+
+        private fun gattErrorToString(status: Int): String = when (status) {
+            BluetoothGatt.GATT_SUCCESS -> "SUCCESS"
+            0x05 -> "AUTHENTICATION_FAILURE"
+            0x08 -> "CONNECTION_TIMEOUT"
+            0x13 -> "UNLIKELY_ERROR"
+            0x101 -> "GATT_CONN_TERMINATE_PEER"
+            0x102 -> "GATT_CONN_TERMINATE_LOCAL"
+            0x103 -> "GATT_CONN_CANCEL"
+            else -> "UNKNOWN($status)"
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            Log.i(TAG, if (status == BluetoothGatt.GATT_SUCCESS) "MTU изменён на $mtu" else "Ошибка изменения MTU: $status")
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (descriptor.uuid == BleProtocol.CCCD_UUID) {
+                Log.i(TAG, "CCCD ${descriptor.characteristic.uuid} write status=$status")
+                gattEvents.trySend(GattEvent.DescriptorWritten(status == BluetoothGatt.GATT_SUCCESS))
+            }
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.e(TAG, "Ошибка обнаружения сервисов: $status")
+                gattEvents.trySend(GattEvent.Disconnected(status))
+                updateError("Ошибка обнаружения сервисов")
+                return
+            }
+
+            if (!findCharacteristics(gatt)) {
+                updateError("Сервис или характеристика не найдены")
+                gatt.disconnect()
+                return
+            }
+
+            bluetoothGatt = gatt
+            gatt.requestMtu(512)
+
+            scope.launch {
+                delay(600)
+                // Дождаться MTU
+                gatt.requestMtu(512)
+                delay(500) // или ждать onMtuChanged через Channel
+
+                // Последовательно — одна за другой!
+                subscribeToNotifyCharacteristic(gatt, logCharacteristic, "логов")
+                subscribeToNotifyCharacteristic(gatt, actionCharacteristic, "действий")
+
+                gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
+                _state.value = BleState.Connected
+                enableAutoReconnect()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        private suspend fun subscribeToNotifyCharacteristic(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic?,
+            label: String,
+        ): Boolean {
+            if (characteristic == null) {
+                Log.w(TAG, "Характеристика $label недоступна, подписка пропущена")
+                return true
+            }
+            if (!gatt.setCharacteristicNotification(characteristic, true)) {
+                Log.e(TAG, "Не удалось включить notify для $label")
+                return false
+            }
+            val cccd = characteristic.descriptors.find { it.uuid == BleProtocol.CCCD_UUID } ?: run {
+                Log.e(TAG, "CCCD дескриптор не найден для $label")
+                return false
+            }
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            gatt.writeDescriptor(cccd)
+            // ← ЖДЁМ onDescriptorWrite перед следующей операцией
+            return withTimeoutOrNull(3_000) {
+                for (event in gattEvents) {
+                    if (event is GattEvent.DescriptorWritten) return@withTimeoutOrNull event.success
+                }
+                false
+            } ?: false
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (characteristic.uuid == BleProtocol.CHAR_TIME_SYNC || characteristic.uuid == BleProtocol.CHAR_NOTIFY) {
+                gattEvents.trySend(GattEvent.WriteResult(status == BluetoothGatt.GATT_SUCCESS))
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            when (characteristic.uuid) {
+                BleProtocol.CHAR_LOG_STREAM -> parseAndAddLog(characteristic.value)
+                BleProtocol.CHAR_ACTION -> {
+                    val code = characteristic.value?.firstOrNull()?.toInt()?.and(0xFF) ?: return
+                    Log.i(TAG, "Получена команда с часов: 0x%02X".format(code))
+                    _actionEvents.tryEmit(code)
+                }
+            }
+        }
+
+        private fun parseAndAddLog(data: ByteArray?) {
+            if (data == null || data.size < 6) return
+            try {
+                val levelCode = data[0].toInt() and 0xFF
+                val stringStart = 5
+                val fullString = String(data, stringStart, data.size - stringStart, Charsets.UTF_8)
+                    .trimEnd('\u0000', ' ', '\n', '\r')
+                val colonIndex = fullString.indexOf(':')
+                val (tag, message) = if (colonIndex > 0) {
+                    fullString.substring(0, colonIndex) to fullString.substring(colonIndex + 1)
+                } else {
+                    "APP" to fullString
+                }
+
+                val entry = LogEntry(level = LogLevel.fromCode(levelCode), tag = tag.take(12), message = message)
+                _logEntries.update { (listOf(entry) + it).take(200) }
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка разбора пакета лога", e)
+            }
+        }
+    }
+
+    fun clearLogs() {
+        _logEntries.value = emptyList()
+    }
+
+    // ==================== Публичный API подключения ====================
+
+    @SuppressLint("MissingPermission")
+    fun startAutoConnect() {
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+        if (!adapter.isEnabled) return
+        val savedMac = getSavedMac() ?: return
+
+        _state.value = BleState.Connecting
+        bluetoothGatt?.close()
+        bluetoothGatt = null
+
+        val device = adapter.getRemoteDevice(savedMac)
+        autoReconnectEnabled = true
+        bluetoothGatt = device.connectGatt(context, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+
+        scope.launch {
+            delay(45_000)
+            if (autoReconnectEnabled && _state.value is BleState.Connecting) {
+                Log.w(TAG, "Таймаут автоконнекта, пробуем прямое подключение...")
+                bluetoothGatt?.close()
+                bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun scanAndConnect() {
+        try {
+            val adapter = BluetoothAdapter.getDefaultAdapter() ?: return updateError("Bluetooth недоступен")
+            if (!adapter.isEnabled) return updateError("Включите Bluetooth")
+
+            val savedMac = getSavedMac()
+            if (savedMac != null) {
+                _state.value = BleState.Connecting
+                try {
+                    val device = adapter.getRemoteDevice(savedMac)
+                    val gatt = connectToDevice(device, autoConnect = false)
+                    if (gatt != null) {
+                        bluetoothGatt = gatt
+                        _state.value = BleState.Connected
+                        return
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Прямое подключение не удалось", e)
+                }
+                clearMac()
+            }
+
+            _state.value = BleState.Scanning
+            val device = scanForDevice(adapter) ?: return updateError("Устройство не найдено (${SCAN_TIMEOUT_MS / 1000} сек)")
+
+            _state.value = BleState.Connecting
+            val gatt = connectToDevice(device, autoConnect = false) ?: return updateError("Не удалось подключиться")
+
+            bluetoothGatt = gatt
+            _state.value = BleState.Connected
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка подключения", e)
+            updateError(e.message ?: "Неизвестная ошибка")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun sendJson(jsonString: String): Boolean = writeMutex.withLock {
+        val gatt = bluetoothGatt
+        val characteristic = notifyCharacteristic
+        if (gatt == null || characteristic == null) {
+            Log.e(TAG, "Не удалось отправить JSON: BLE не подключён")
+            return@withLock false
+        }
+        val bytes = jsonString.toByteArray(Charsets.UTF_8)
+        if (bytes.size > 200) {
+            Log.w(TAG, "JSON длиной ${bytes.size} байт превышает рекомендованный лимит 200 байт")
+        }
+        writeCharacteristic(gatt, characteristic, bytes)
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun syncTime() = writeMutex.withLock {
+        val gatt = bluetoothGatt ?: return updateError("Нет подключения")
+        val characteristic = timeCharacteristic ?: return updateError("Нет подключения")
+        try {
+            _state.value = BleState.Syncing
+            val payload = encodeTimePayload()
+            val success = writeCharacteristic(gatt, characteristic, payload)
+            if (success) {
+                _state.value = BleState.SyncComplete
+                delay(2000)
+                if (_state.value is BleState.SyncComplete) _state.value = BleState.Connected
+            } else {
+                updateError("Ошибка записи в характеристику времени")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            updateError("Ошибка синхронизации: ${e.message}")
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun disconnect() {
+        disableAutoReconnect()
+        try {
+            bluetoothGatt?.disconnect()
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка отключения", e)
+            bluetoothGatt?.close()
+        } finally {
+            bluetoothGatt = null
+            timeCharacteristic = null
+            notifyCharacteristic = null
+            actionCharacteristic = null
+            logCharacteristic = null
+            drainGattEvents()
+            _state.value = BleState.Idle
+        }
+    }
+
+    val isConnected: Boolean
+        get() = _state.value is BleState.Connected || _state.value is BleState.SyncComplete
+
+    // ==================== Сканирование / подключение (детали) ====================
+
+    @SuppressLint("MissingPermission")
+    private suspend fun scanForDevice(adapter: BluetoothAdapter): BluetoothDevice? {
+        val scanner = adapter.bluetoothLeScanner ?: return null
+        return try {
+            withTimeoutOrNull(SCAN_TIMEOUT_MS) {
+                suspendCancellableCoroutine { cont ->
+                    val callback = object : ScanCallback() {
+                        override fun onScanResult(callbackType: Int, result: ScanResult) {
+                            val name = result.scanRecord?.deviceName ?: result.device.name
+                            if (name?.equals(BleProtocol.DEVICE_NAME, ignoreCase = true) == true && cont.isActive) {
+                                cont.resume(result.device)
+                            }
+                        }
+
+                        override fun onScanFailed(errorCode: Int) {
+                            Log.e(TAG, "Сканирование не удалось: код $errorCode")
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                    scanner.startScan(callback)
+                    cont.invokeOnCancellation { scanner.stopScan(callback) }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка сканирования", e)
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectToDevice(device: BluetoothDevice, autoConnect: Boolean): BluetoothGatt? {
+        drainGattEvents()
+        val gatt = device.connectGatt(context, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        val timeout = if (autoConnect) 30_000L else CONNECT_TIMEOUT_MS
+
+        return withTimeoutOrNull(timeout) {
+            for (event in gattEvents) {
+                when (event) {
+                    is GattEvent.ServicesDiscovered -> return@withTimeoutOrNull event.gatt
+                    is GattEvent.Disconnected -> {
+                        gatt.close()
+                        return@withTimeoutOrNull null
+                    }
+                    is GattEvent.WriteResult,
+                    is GattEvent.DescriptorWritten -> continue  // игнорируем
+                }
+            }
+            null
+        } ?: run {
+            Log.w(TAG, "Таймаут подключения")
+            if (!autoConnect) {
+                gatt.disconnect()
+                gatt.close()
+            }
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun findCharacteristics(gatt: BluetoothGatt): Boolean {
+        val service = gatt.getService(BleProtocol.SERVICE_UUID) ?: run {
+            Log.e(TAG, "Сервис ${BleProtocol.SERVICE_UUID} не найден")
+            return false
+        }
+        timeCharacteristic = service.getCharacteristic(BleProtocol.CHAR_TIME_SYNC)
+        notifyCharacteristic = service.getCharacteristic(BleProtocol.CHAR_NOTIFY)
+        actionCharacteristic = service.getCharacteristic(BleProtocol.CHAR_ACTION)
+        logCharacteristic = service.getCharacteristic(BleProtocol.CHAR_LOG_STREAM)
+
+        if (timeCharacteristic == null) Log.e(TAG, "Характеристика времени не найдена")
+        if (notifyCharacteristic == null) Log.e(TAG, "Характеристика уведомлений не найдена")
+        if (actionCharacteristic == null) {
+            Log.w(TAG, "Характеристика действий не найдена — команды с часов (плеер и т.д.) работать не будут")
+        }
+        if (logCharacteristic == null) Log.w(TAG, "Характеристика логов не найдена")
+
+        return timeCharacteristic != null && notifyCharacteristic != null
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun writeCharacteristic(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        payload: ByteArray,
+    ): Boolean {
+        drainGattEvents()
+        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        characteristic.value = payload
+        if (!gatt.writeCharacteristic(characteristic)) {
+            Log.e(TAG, "writeCharacteristic() вернул false")
+            return false
+        }
+        return withTimeoutOrNull(WRITE_TIMEOUT_MS) {
+            for (event in gattEvents) {
+                when (event) {
+                    is GattEvent.WriteResult -> return@withTimeoutOrNull event.success
+                    is GattEvent.Disconnected -> return@withTimeoutOrNull false
+                    is GattEvent.ServicesDiscovered -> continue
+                    is GattEvent.DescriptorWritten -> continue  // игнорируем
+                }
+            }
+            false
+        } ?: false
+    }
+
+    private fun encodeTimePayload(timestampMs: Long = System.currentTimeMillis()): ByteArray {
+        val utcEpochSec = timestampMs / 1000L
+        val offsetSec = TimeZone.getDefault().getOffset(timestampMs) / 1000L
+        val localEpochSec = (utcEpochSec + offsetSec).toInt()
+        return ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(localEpochSec).array()
+    }
+
+    private fun updateError(message: String) {
+        Log.e(TAG, message)
+        _state.value = BleState.Error(message)
+    }
+
+    private fun saveMac(mac: String) = prefs.edit().putString(KEY_MAC_ADDRESS, mac).apply()
+    private fun getSavedMac(): String? = prefs.getString(KEY_MAC_ADDRESS, null)
+    private fun clearMac() = prefs.edit().remove(KEY_MAC_ADDRESS).apply()
+    private fun drainGattEvents() {
+        while (gattEvents.tryReceive().isSuccess) {
+        }
+    }
+}
+===== ./ble/BleProtocol.kt =====
+package my.k.dharmax.ble
+
+import org.json.JSONObject
+import java.util.UUID
+
+/**
+ * Единый источник правды по BLE-протоколу связи с часами DharmaX (ESP32-S3, NimBLE).
+ *
+ * Должен оставаться в 1:1 соответствии с `svc_ble_sync.c` на стороне часов —
+ * см. также ble_protocol_additions.md / svc_ble_sync_patch.md, приложенные к
+ * проекту. Раньше сборка JSON-пакетов была продублирована в трёх местах
+ * (MainActivity, WatchNotificationService, NotificationActionReceiver) —
+ * теперь один источник правды.
+ */
+object BleProtocol {
+
+    // ---- GATT UUID-ы (совпадают с svc_ble_sync.c: BLE_SVC_UUID_TIME_SYNC = 0x1234 и т.д.) ----
+    val SERVICE_UUID: UUID = UUID.fromString("00001234-0000-1000-8000-00805f9b34fb")
+
+    /** WRITE: телефон -> часы, epoch-время (4 байта, little-endian). */
+    val CHAR_TIME_SYNC: UUID = UUID.fromString("00005678-0000-1000-8000-00805f9b34fb")
+
+    /** WRITE: телефон -> часы, JSON-пакет {"t": "...", "d": {...}}. */
+    val CHAR_NOTIFY: UUID = UUID.fromString("00005679-0000-1000-8000-00805f9b34fb")
+
+    /** NOTIFY: часы -> телефон, 1 байт кода действия (авто-яркость, плеер). */
+    val CHAR_ACTION: UUID = UUID.fromString("00005680-0000-1000-8000-00805f9b34fb")
+
+    /** NOTIFY: часы -> телефон, бинарный лог-стрим. */
+    val CHAR_LOG_STREAM: UUID = UUID.fromString("00005681-0000-1000-8000-00805f9b34fb")
+
+    val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+    const val DEVICE_NAME = "DharmaX"
+
+    // ---- Коды действий "часы -> телефон" на характеристике CHAR_ACTION ----
+    // 0x01/0x02 уже существуют на прошивке (авто-яркость, см. svc_auto_brightness);
+    // 0x10-0x12 добавлены в ble_protocol_additions.md для плеера.
+    const val ACTION_AUTO_BRIGHTNESS_ON = 0x01
+    const val ACTION_AUTO_BRIGHTNESS_OFF = 0x02
+    const val ACTION_MEDIA_PLAY_PAUSE = 0x10
+    const val ACTION_MEDIA_NEXT = 0x11
+    const val ACTION_MEDIA_PREV = 0x12
+
+    // ---- Типы JSON-пакетов "t" (телефон -> часы) на характеристике CHAR_NOTIFY ----
+    private const val TYPE_NOTIFY_NEW = "n_new"
+    private const val TYPE_NOTIFY_DEL = "n_del"
+    private const val TYPE_EVENT_NEW = "e_new"
+    private const val TYPE_EVENT_DEL = "e_del"
+    private const val TYPE_NEWS_NEW = "news_new"
+    private const val TYPE_MEDIA = "media"
+    private const val TYPE_PHONE_STATUS = "phone_status"
+
+    // -- Уведомления (n_new/n_del) --
+    fun notificationNew(
+        id: String,
+        app: String,
+        title: String,
+        text: String,
+        group: String = "",
+        ts: Long = nowSec(),
+    ): String = packet(TYPE_NOTIFY_NEW, feedItem(id, app, title, text, group, ts))
+
+    fun notificationDelete(id: String? = null, group: String? = null): String =
+        packet(TYPE_NOTIFY_DEL, deleteItem(id, group))
+
+    // -- События календаря (e_new/e_del) - тот же формат, что n_new/n_del --
+    fun eventNew(
+        id: String,
+        calendarName: String,
+        title: String,
+        text: String,
+        group: String = "",
+        ts: Long = nowSec(),
+    ): String = packet(TYPE_EVENT_NEW, feedItem(id, calendarName, title, text, group, ts))
+
+    fun eventDelete(id: String? = null, group: String? = null): String =
+        packet(TYPE_EVENT_DEL, deleteItem(id, group))
+
+    // -- Новости (news_new) - у часов нет обработчика удаления новости --
+    fun newsNew(id: String, source: String, title: String, text: String, ts: Long = nowSec()): String =
+        packet(
+            TYPE_NEWS_NEW,
+            JSONObject().apply {
+                put("id", id)
+                put("app", source)
+                put("title", title)
+                put("txt", text)
+                put("ts", ts)
+            },
+        )
+
+    // -- Плеер (media): телефон шлёт текущее состояние при каждом изменении --
+    fun mediaState(title: String, artist: String, positionSec: Int, durationSec: Int, isPlaying: Boolean): String =
+        packet(
+            TYPE_MEDIA,
+            JSONObject().apply {
+                put("title", title)
+                put("artist", artist)
+                put("pos", positionSec)
+                put("dur", durationSec)
+                put("playing", isPlaying)
+            },
+        )
+
+    // -- Статус телефона (phone_status): связь/батарея/оператор --
+    fun phoneStatus(signalPercent: Int?, batteryPercent: Int?, charging: Boolean, carrier: String): String =
+        packet(
+            TYPE_PHONE_STATUS,
+            JSONObject().apply {
+                put("signal", signalPercent ?: -1)
+                put("battery", batteryPercent ?: -1)
+                put("charging", charging)
+                put("carrier", carrier)
+            },
+        )
+
+    private fun packet(type: String, data: JSONObject): String =
+        JSONObject().put("t", type).put("d", data).toString()
+
+    private fun feedItem(id: String, app: String, title: String, text: String, group: String, ts: Long) =
+        JSONObject().apply {
+            put("id", id)
+            put("app", app)
+            put("title", title)
+            put("txt", text)
+            put("ts", ts)
+            if (group.isNotEmpty()) put("grp", group)
+        }
+
+    private fun deleteItem(id: String?, group: String?) =
+        JSONObject().apply {
+            if (!group.isNullOrEmpty()) put("grp", group)
+            if (!id.isNullOrEmpty()) put("id", id)
+        }
+
+    private fun nowSec() = System.currentTimeMillis() / 1000
+}
+
+===== ./ble/BlePermissions.kt =====
+package my.k.dharmax.ble
+
+import android.Manifest
+import android.os.Build
+
+object BlePermissions {
+    fun getRequiredPermissions(): Array<String> {
+        val permissions = mutableListOf<String>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN)
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // Опционально: без него сигнал в "Статусе телефона" отображается как "неизвестно".
+        permissions.add(Manifest.permission.READ_PHONE_STATE)
+
+        return permissions.toTypedArray()
+    }
+}
+
+===== ./print.sh =====
+find . -type f -print0 | while IFS= read -r -d '' file; do
+    echo "===== $file ====="
+    if [[ $(basename "$file") == "lv_font_montserrat_14_cyrillic.c" ]]; then
+        echo "---"
+    else
+        cat "$file"
+    fi
+    echo
+done > all_files.txt
+===== ./all_files.txt =====
+
+===== ./media/MediaControlHandler.kt =====
+package my.k.dharmax.media
+
+import android.content.ComponentName
+import android.content.Context
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.BleProtocol
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.notifications.WatchNotificationService
+
+/**
+ * Мост между активной медиасессией Android (Spotify/YouTube Music/...) и
+ * командами плеера с часов (CHAR_ACTION коды 0x10-0x12, см. ble_protocol_additions.md).
+ *
+ * Использует тот же компонент [WatchNotificationService], под который уже
+ * запрашивается доступ к уведомлениям — этого достаточно, чтобы Android
+ * разрешил читать активные медиасессии (без него getActiveSessions() бросает
+ * SecurityException).
+ */
+class MediaControlHandler private constructor(private val context: Context) {
+
+    companion object {
+        private const val TAG = "MediaControlHandler"
+
+        @Volatile
+        private var INSTANCE: MediaControlHandler? = null
+
+        fun getInstance(context: Context): MediaControlHandler =
+            INSTANCE ?: synchronized(this) {
+                INSTANCE ?: MediaControlHandler(context.applicationContext).also { INSTANCE = it }
+            }
+    }
+
+    data class MediaSnapshot(
+        val hasActiveSession: Boolean,
+        val title: String = "",
+        val artist: String = "",
+        val positionSec: Int = 0,
+        val durationSec: Int = 0,
+        val isPlaying: Boolean = false,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val sessionManager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+    private val listenerComponent = ComponentName(context, WatchNotificationService::class.java)
+
+    private var activeController: MediaController? = null
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) = refreshSnapshot()
+        override fun onPlaybackStateChanged(state: PlaybackState?) = refreshSnapshot()
+        override fun onSessionDestroyed() {
+            activeController = null
+            _snapshot.value = MediaSnapshot(hasActiveSession = false)
+        }
+    }
+
+    private val _snapshot = MutableStateFlow(MediaSnapshot(hasActiveSession = false))
+    val snapshot: StateFlow<MediaSnapshot> = _snapshot.asStateFlow()
+
+    private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+        bindTo(controllers?.firstOrNull())
+    }
+
+    /** Начать слежение за активными медиасессиями. Вызывать один раз после выдачи доступа к уведомлениям. */
+    fun start() {
+        try {
+            sessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
+            bindTo(sessionManager.getActiveSessions(listenerComponent).firstOrNull())
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Нет доступа к медиасессиям — включите доступ к уведомлениям", e)
+        }
+    }
+
+    fun stop() {
+        try {
+            sessionManager.removeOnActiveSessionsChangedListener(sessionsListener)
+        } catch (_: Exception) {
+        }
+        activeController?.unregisterCallback(controllerCallback)
+        activeController = null
+    }
+
+    /** Слушать команды с часов и применять их к активной медиасессии. */
+    fun bindToWatch(watchSync: WatchTimeSync) {
+        scope.launch {
+            watchSync.actionEvents.collect { code ->
+                when (code) {
+                    BleProtocol.ACTION_MEDIA_PLAY_PAUSE -> togglePlayPause()
+                    BleProtocol.ACTION_MEDIA_NEXT -> skipNext()
+                    BleProtocol.ACTION_MEDIA_PREV -> skipPrevious()
+                }
+            }
+        }
+    }
+
+    fun togglePlayPause() {
+        val controller = activeController ?: return
+        val playing = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        if (playing) controller.transportControls.pause() else controller.transportControls.play()
+    }
+
+    fun skipNext() {
+        activeController?.transportControls?.skipToNext()
+    }
+
+    fun skipPrevious() {
+        activeController?.transportControls?.skipToPrevious()
+    }
+
+    /** JSON для ручной отправки на часы (кнопка "Отправить состояние" на экране плеера). */
+    fun buildStatePacket(): String {
+        val snap = _snapshot.value
+        return if (snap.hasActiveSession) {
+            BleProtocol.mediaState(snap.title, snap.artist, snap.positionSec, snap.durationSec, snap.isPlaying)
+        } else {
+            BleProtocol.mediaState("Тестовый трек", "DharmaX", 42, 210, isPlaying = true)
+        }
+    }
+
+    private fun bindTo(controller: MediaController?) {
+        activeController?.unregisterCallback(controllerCallback)
+        activeController = controller
+        controller?.registerCallback(controllerCallback)
+        refreshSnapshot()
+    }
+
+    private fun refreshSnapshot() {
+        val controller = activeController
+        if (controller == null) {
+            _snapshot.value = MediaSnapshot(hasActiveSession = false)
+            return
+        }
+        val metadata = controller.metadata
+        val playback = controller.playbackState
+        _snapshot.value = MediaSnapshot(
+            hasActiveSession = true,
+            title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "",
+            artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "",
+            positionSec = ((playback?.position ?: 0L) / 1000L).toInt(),
+            durationSec = ((metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L) / 1000L).toInt(),
+            isPlaying = playback?.state == PlaybackState.STATE_PLAYING,
+        )
+    }
+}
+
+===== ./ui/DharmaXApp.kt =====
+package my.k.dharmax.ui
+
+import android.annotation.SuppressLint
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.BlePermissions
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.media.MediaControlHandler
+import my.k.dharmax.phone.PhoneStatusProvider
+import my.k.dharmax.ui.screens.ControlScreen
+import my.k.dharmax.ui.screens.FeedScreen
+import my.k.dharmax.ui.screens.LogScreen
+import my.k.dharmax.ui.screens.PhoneStatusScreen
+import my.k.dharmax.ui.screens.PlayerScreen
+
+private enum class AppTab(val title: String, val icon: ImageVector) {
+    CONTROL("Часы", Icons.Default.Settings),
+    FEED("Лента", Icons.Default.Notifications),
+    PLAYER("Плеер", Icons.Default.PlayArrow),
+    PHONE("Телефон", Icons.Default.SignalCellularAlt),
+    LOGS("Логи", Icons.Default.BugReport),
+}
+
+@SuppressLint("MissingPermission")
+@Composable
+fun DharmaXApp(
+    watchSync: WatchTimeSync,
+    mediaHandler: MediaControlHandler,
+    phoneStatus: PhoneStatusProvider,
+) {
+    val context = LocalContext.current
+    val bleState by watchSync.state.collectAsState()
+    val logEntries by watchSync.logEntries.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    var currentTab by remember { mutableStateOf(AppTab.CONTROL) }
+    var permissionsRequested by remember { mutableStateOf(false) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result ->
+        // READ_PHONE_STATE опционален - без него сигнал в "Статусе телефона" просто
+        // отображается как "неизвестно", это не блокирует подключение к часам.
+        val requiredGranted = BlePermissions.getRequiredPermissions()
+            .filterNot { it == android.Manifest.permission.READ_PHONE_STATE }
+            .all { result[it] == true }
+        if (requiredGranted) {
+            scope.launch { watchSync.scanAndConnect() }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!permissionsRequested) {
+            permissionsRequested = true
+            permissionLauncher.launch(BlePermissions.getRequiredPermissions())
+        }
+    }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                AppTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = currentTab == tab,
+                        onClick = { currentTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.title) },
+                        label = { Text(tab.title) },
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        when (currentTab) {
+            AppTab.CONTROL -> ControlScreen(
+                watchSync = watchSync,
+                bleState = bleState,
+                scope = scope,
+                context = context,
+                modifier = Modifier.padding(padding),
+            )
+            AppTab.FEED -> FeedScreen(watchSync = watchSync, scope = scope, modifier = Modifier.padding(padding))
+            AppTab.PLAYER -> PlayerScreen(
+                watchSync = watchSync,
+                mediaHandler = mediaHandler,
+                scope = scope,
+                modifier = Modifier.padding(padding),
+            )
+            AppTab.PHONE -> PhoneStatusScreen(
+                watchSync = watchSync,
+                phoneStatus = phoneStatus,
+                scope = scope,
+                modifier = Modifier.padding(padding),
+            )
+            AppTab.LOGS -> LogScreen(watchSync = watchSync, logEntries = logEntries, modifier = Modifier.padding(padding))
+        }
+    }
+}
+===== ./ui/Theme.kt =====
+package my.k.dharmax.ui.theme
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import my.k.dharmax.ble.WatchTimeSync
+
+// Единая палитра DharmaX: глубокий графит + электрик-фиолетовый акцент.
+// Раньше цвета были хардкожены точечно по разным экранам (своя тёмная тема
+// только на экране логов, отдельные хексы для карточки статуса) — теперь
+// один источник правды для всего приложения.
+val DharmaBackground = Color(0xFF0E0F13)
+val DharmaSurface = Color(0xFF16171D)
+val DharmaSurfaceElevated = Color(0xFF1F212A)
+val DharmaPrimary = Color(0xFF7C5CFF)
+val DharmaPrimaryVariant = Color(0xFF5B3FE0)
+val DharmaOnPrimary = Color(0xFFFFFFFF)
+val DharmaSuccess = Color(0xFF34D399)
+val DharmaWarning = Color(0xFFF59E0B)
+val DharmaError = Color(0xFFEF4444)
+val DharmaTextPrimary = Color(0xFFF4F4F6)
+val DharmaTextSecondary = Color(0xFF9A9CA8)
+val DharmaOutline = Color(0xFF2A2C36)
+
+private val DharmaColorScheme = darkColorScheme(
+    primary = DharmaPrimary,
+    onPrimary = DharmaOnPrimary,
+    secondary = DharmaPrimaryVariant,
+    tertiary = DharmaWarning,
+    background = DharmaBackground,
+    surface = DharmaSurface,
+    surfaceVariant = DharmaSurfaceElevated,
+    error = DharmaError,
+    onBackground = DharmaTextPrimary,
+    onSurface = DharmaTextPrimary,
+    onSurfaceVariant = DharmaTextSecondary,
+    outline = DharmaOutline,
+    primaryContainer = DharmaPrimaryVariant,
+    onPrimaryContainer = DharmaOnPrimary,
+)
+
+private val DharmaTypography = Typography(
+    headlineLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 28.sp, letterSpacing = (-0.5).sp),
+    titleMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 17.sp),
+    bodyLarge = TextStyle(fontWeight = FontWeight.Normal, fontSize = 16.sp, lineHeight = 22.sp),
+    bodyMedium = TextStyle(fontWeight = FontWeight.Normal, fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontWeight = FontWeight.Normal, fontSize = 12.sp, lineHeight = 16.sp),
+    labelSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 11.sp),
+)
+
+@Composable
+fun DharmaXTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = DharmaColorScheme,
+        typography = DharmaTypography,
+        content = content,
+    )
+}
+
+// Сопоставление уровня лога с цветом вынесено в UI-слой, чтобы BLE-модуль
+// не зависел от Compose-типов.
+fun WatchTimeSync.LogLevel.toColor(): Color = when (this) {
+    WatchTimeSync.LogLevel.ERROR -> DharmaError
+    WatchTimeSync.LogLevel.WARN -> DharmaWarning
+    WatchTimeSync.LogLevel.INFO -> DharmaSuccess
+    WatchTimeSync.LogLevel.DEBUG -> DharmaTextSecondary
+}
+
+===== ./ui/MainActivity.kt =====
+package my.k.dharmax.ui
+
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.media.MediaControlHandler
+import my.k.dharmax.phone.PhoneStatusProvider
+import my.k.dharmax.ui.theme.DharmaXTheme
+
+class MainActivity : ComponentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val watchSync = WatchTimeSync.getInstance(this)
+        val mediaHandler = MediaControlHandler.getInstance(this)
+        val phoneStatus = PhoneStatusProvider.getInstance(this)
+
+        mediaHandler.start()
+        mediaHandler.bindToWatch(watchSync)
+        phoneStatus.start()
+
+        setContent {
+            DharmaXTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    DharmaXApp(watchSync = watchSync, mediaHandler = mediaHandler, phoneStatus = phoneStatus)
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        MediaControlHandler.getInstance(this).stop()
+        PhoneStatusProvider.getInstance(this).stop()
+    }
+}
+===== ./ui/screens/PhoneStatusScreen.kt =====
+package my.k.dharmax.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.phone.PhoneStatusProvider
+
+@Composable
+fun PhoneStatusScreen(
+    watchSync: WatchTimeSync,
+    phoneStatus: PhoneStatusProvider,
+    scope: CoroutineScope,
+    modifier: Modifier = Modifier,
+) {
+    var snapshot by remember { mutableStateOf(phoneStatus.currentSnapshot()) }
+    var autoSend by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            snapshot = phoneStatus.currentSnapshot()
+            delay(3000)
+        }
+    }
+
+    LaunchedEffect(autoSend) {
+        while (autoSend) {
+            watchSync.sendJson(phoneStatus.buildStatusPacket())
+            delay(30_000)
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("Статус телефона", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(24.dp))
+
+        StatusRow(
+            "Батарея",
+            if (snapshot.batteryPercent >= 0) "${snapshot.batteryPercent}%${if (snapshot.charging) " (заряжается)" else ""}" else "неизвестно",
+        )
+        StatusRow("Сигнал", snapshot.signalPercent?.let { "$it%" } ?: "неизвестно (нет разрешения READ_PHONE_STATE)")
+        StatusRow("Оператор", snapshot.carrier)
+
+        Spacer(Modifier.height(24.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("Авто-отправка каждые 30 сек", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Switch(checked = autoSend, onCheckedChange = { autoSend = it })
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        Button(
+            onClick = { scope.launch { watchSync.sendJson(phoneStatus.buildStatusPacket()) } },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("Отправить сейчас") }
+    }
+}
+
+@Composable
+private fun StatusRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+===== ./ui/screens/FeedScreen.kt =====
+package my.k.dharmax.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.BleProtocol
+import my.k.dharmax.ble.WatchTimeSync
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class FeedKind(val label: String) { EVENTS("События"), NEWS("Новости") }
+
+private data class FeedItem(val id: String, val title: String, val text: String, val sentAt: Long = System.currentTimeMillis())
+
+@Composable
+fun FeedScreen(watchSync: WatchTimeSync, scope: CoroutineScope, modifier: Modifier = Modifier) {
+    var kind by remember { mutableStateOf(FeedKind.EVENTS) }
+    val eventsSent = remember { mutableStateListOf<FeedItem>() }
+    val newsSent = remember { mutableStateListOf<FeedItem>() }
+
+    var title by remember(kind) { mutableStateOf("") }
+    var text by remember(kind) { mutableStateOf("") }
+
+    Column(modifier = modifier.fillMaxSize().padding(16.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FeedKind.entries.forEach { item ->
+                if (kind == item) {
+                    Button(onClick = { kind = item }, modifier = Modifier.weight(1f)) { Text(item.label) }
+                } else {
+                    OutlinedButton(onClick = { kind = item }, modifier = Modifier.weight(1f)) { Text(item.label) }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Заголовок") }, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Текст") }, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(12.dp))
+
+        Button(
+            onClick = {
+                val id = "${kind.name.lowercase()}_${System.currentTimeMillis()}"
+                val safeTitle = title.ifBlank { if (kind == FeedKind.EVENTS) "Событие" else "Новость" }
+                val safeText = text.ifBlank { "Без описания" }
+                val payload = if (kind == FeedKind.EVENTS) {
+                    BleProtocol.eventNew(id = id, calendarName = "Календарь", title = safeTitle, text = safeText)
+                } else {
+                    BleProtocol.newsNew(id = id, source = "Новости", title = safeTitle, text = safeText)
+                }
+                scope.launch { watchSync.sendJson(payload) }
+                val list = if (kind == FeedKind.EVENTS) eventsSent else newsSent
+                list.add(0, FeedItem(id, safeTitle, safeText))
+                title = ""
+                text = ""
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("Отправить на часы") }
+
+        Spacer(Modifier.height(20.dp))
+        Text("Отправлено", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(8.dp))
+
+        val history = if (kind == FeedKind.EVENTS) eventsSent else newsSent
+        if (history.isEmpty()) {
+            Text(
+                "Пока ничего не отправлено",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(history, key = { it.id }) { item ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                Text(item.title, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(item.sentAt)),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(item.text, style = MaterialTheme.typography.bodyMedium)
+                            // news_new не имеет пары для удаления в прошивке (только n_del/e_del) —
+                            // кнопка отключена для новостей, чтобы не создавать иллюзию рабочей функции.
+                            TextButton(
+                                onClick = {
+                                    scope.launch { watchSync.sendJson(BleProtocol.eventDelete(id = item.id)) }
+                                    history.remove(item)
+                                },
+                                enabled = kind == FeedKind.EVENTS,
+                            ) { Text("Удалить с часов") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+===== ./ui/screens/ControlScreen.kt =====
+package my.k.dharmax.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.BleForegroundService
+import my.k.dharmax.ble.BleProtocol
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.notifications.isNotificationListenerEnabled
+
+@Composable
+private fun StatusCard(state: WatchTimeSync.BleState) {
+    val isPositive = state is WatchTimeSync.BleState.Connected || state is WatchTimeSync.BleState.SyncComplete
+    val isError = state is WatchTimeSync.BleState.Error
+    val container = when {
+        isError -> MaterialTheme.colorScheme.errorContainer
+        isPositive -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val content = when {
+        isError -> MaterialTheme.colorScheme.onErrorContainer
+        isPositive -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(color = container, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = state.displayMessage,
+            modifier = Modifier.padding(16.dp),
+            color = content,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+    }
+}
+
+@Composable
+private fun CurrentTimeDisplay() {
+    var currentTime by remember { mutableStateOf(formatCurrentTime()) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            currentTime = formatCurrentTime()
+        }
+    }
+    Text(
+        text = "Время телефона: $currentTime",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+private fun formatCurrentTime(): String =
+    java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+
+@SuppressLint("MissingPermission")
+@Composable
+fun ControlScreen(
+    watchSync: WatchTimeSync,
+    bleState: WatchTimeSync.BleState,
+    scope: CoroutineScope,
+    context: Context,
+    modifier: Modifier = Modifier,
+) {
+    val isConnected = bleState is WatchTimeSync.BleState.Connected || bleState is WatchTimeSync.BleState.SyncComplete
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = "DharmaX",
+            style = MaterialTheme.typography.headlineLarge,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.height(24.dp))
+        StatusCard(state = bleState)
+        Spacer(Modifier.height(24.dp))
+
+        Button(
+            onClick = {
+                scope.launch {
+                    if (isConnected) {
+                        watchSync.disconnect()
+                        delay(300)
+                    }
+                    BleForegroundService.start(context)
+                    watchSync.scanAndConnect()
+                }
+            },
+            enabled = !bleState.isActive,
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) { Text(bleState.connectButtonText) }
+
+        Spacer(Modifier.height(12.dp))
+
+        Button(
+            onClick = { scope.launch { watchSync.syncTime() } },
+            enabled = isConnected,
+            modifier = Modifier.fillMaxWidth().height(56.dp),
+        ) { Text("Синхронизировать время") }
+
+        Spacer(Modifier.height(12.dp))
+
+        OutlinedButton(
+            onClick = {
+                watchSync.disconnect()
+                BleForegroundService.stop(context)
+            },
+            enabled = isConnected || bleState is WatchTimeSync.BleState.Error,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("Отключиться") }
+
+        NotificationAccessRow(context)
+
+        Spacer(Modifier.height(20.dp))
+        TestPacketsSection(watchSync = watchSync, scope = scope, enabled = isConnected)
+
+        Spacer(Modifier.height(20.dp))
+        CurrentTimeDisplay()
+    }
+}
+
+@Composable
+private fun NotificationAccessRow(context: Context) {
+    var granted by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) granted = isNotificationListenerEnabled(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    Spacer(Modifier.height(12.dp))
+    if (!granted) {
+        Button(
+            onClick = { context.startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")) },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
+        ) { Text("Включить доступ к уведомлениям") }
+    } else {
+        Text(
+            "Доступ к уведомлениям разрешён",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+}
+
+/** Кнопки ручной отправки тестовых пакетов каждого типа — для проверки протокола без реальных данных. */
+@Composable
+private fun TestPacketsSection(watchSync: WatchTimeSync, scope: CoroutineScope, enabled: Boolean) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text("Тестовые пакеты", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(bottom = 8.dp))
+        val tests = listOf<Pair<String, () -> String>>(
+            "Уведомление" to {
+                BleProtocol.notificationNew(
+                    id = "test_${System.currentTimeMillis()}",
+                    app = "DharmaX",
+                    title = "Тест",
+                    text = "Проверка связи",
+                )
+            },
+            "Событие" to {
+                BleProtocol.eventNew(
+                    id = "test_${System.currentTimeMillis()}",
+                    calendarName = "Календарь",
+                    title = "Встреча",
+                    text = "Через 15 минут",
+                )
+            },
+            "Новость" to {
+                BleProtocol.newsNew(
+                    id = "test_${System.currentTimeMillis()}",
+                    source = "Новости",
+                    title = "Заголовок",
+                    text = "Тестовая новость",
+                )
+            },
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(tests) { (label, buildPacket) ->
+                OutlinedButton(onClick = { scope.launch { watchSync.sendJson(buildPacket()) } }, enabled = enabled) {
+                    Text(label)
+                }
+            }
+        }
+    }
+}
+===== ./ui/screens/PlayerScreen.kt =====
+package my.k.dharmax.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.media.MediaControlHandler
+
+@Composable
+fun PlayerScreen(
+    watchSync: WatchTimeSync,
+    mediaHandler: MediaControlHandler,
+    scope: CoroutineScope,
+    modifier: Modifier = Modifier,
+) {
+    val snapshot by mediaHandler.snapshot.collectAsState()
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("Плеер телефона", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(16.dp))
+
+        if (snapshot.hasActiveSession) {
+            Text(snapshot.title.ifBlank { "Без названия" }, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+            Text(snapshot.artist, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Text(
+                "Нет активного плеера. Включите музыку на телефоне — или отправьте тестовое состояние ниже.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { mediaHandler.skipPrevious() }, enabled = snapshot.hasActiveSession) {
+                Icon(Icons.Default.SkipPrevious, contentDescription = "Предыдущий")
+            }
+            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary) {
+                IconButton(onClick = { mediaHandler.togglePlayPause() }, enabled = snapshot.hasActiveSession) {
+                    Icon(
+                        if (snapshot.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = "Пауза/Воспроизведение",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+            }
+            IconButton(onClick = { mediaHandler.skipNext() }, enabled = snapshot.hasActiveSession) {
+                Icon(Icons.Default.SkipNext, contentDescription = "Следующий")
+            }
+        }
+
+        Spacer(Modifier.height(32.dp))
+
+        Button(
+            onClick = { scope.launch { watchSync.sendJson(mediaHandler.buildStatePacket()) } },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("Отправить состояние на часы") }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Часы шлют сюда команды play/pause/next/prev (0x10-0x12) — они применяются к активному плееру автоматически.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+===== ./ui/screens/LogScreen.kt =====
+package my.k.dharmax.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+//import androidx.compose.foundation.layout.fillParentMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.ui.theme.toColor
+
+@Composable
+fun LogScreen(
+    watchSync: WatchTimeSync,
+    logEntries: List<WatchTimeSync.LogEntry>,
+    modifier: Modifier = Modifier,
+) {
+    val lazyListState = rememberLazyListState()
+    var autoScrollEnabled by remember { mutableStateOf(true) }
+
+    LaunchedEffect(logEntries.size) {
+        if (autoScrollEnabled && logEntries.isNotEmpty()) lazyListState.animateScrollToItem(0)
+    }
+    LaunchedEffect(lazyListState) {
+        snapshotFlow { lazyListState.firstVisibleItemIndex }.collect { autoScrollEnabled = it == 0 }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text("Логи с часов", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    "${logEntries.size} записей",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            OutlinedButton(onClick = { watchSync.clearLogs() }, enabled = logEntries.isNotEmpty()) {
+                Icon(Icons.Default.Delete, contentDescription = "Очистить", modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Очистить")
+            }
+        }
+
+        LazyColumn(
+            state = lazyListState,
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            reverseLayout = true,
+            contentPadding = PaddingValues(vertical = 8.dp),
+        ) {
+            if (logEntries.isEmpty()) {
+                item {
+                    Box(modifier = Modifier.fillParentMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            "Нет логов.\nПодключите часы для получения логов в реальном времени.",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                items(logEntries, key = { it.uniqueId }) { entry -> LogItem(entry) }
+            }
+        }
+
+        if (!autoScrollEnabled && logEntries.isNotEmpty()) {
+            Box(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), contentAlignment = Alignment.Center) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .clickable { autoScrollEnabled = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Вниз", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogItem(entry: WatchTimeSync.LogEntry) {
+    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.Top) {
+            Text(
+                entry.displayTime,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(72.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .background(entry.level.toColor().copy(alpha = 0.25f), shape = CircleShape)
+                    .padding(vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(entry.level.label, style = MaterialTheme.typography.labelSmall, color = entry.level.toColor(), fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(entry.tag, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                Text(entry.message, style = MaterialTheme.typography.bodySmall, lineHeight = 16.sp)
+            }
+        }
+    }
+}
+===== ./phone/PhoneStatusProvider.kt =====
+package my.k.dharmax.phone
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.BatteryManager
+import android.telephony.PhoneStateListener
+import android.telephony.SignalStrength
+import android.telephony.TelephonyManager
+import androidx.core.content.ContextCompat
+import my.k.dharmax.ble.BleProtocol
+
+/**
+ * Собирает статус телефона (батарея/сигнал/оператор) для пакета "phone_status"
+ * (см. ble_protocol_additions.md). Сигнал — best-effort: без разрешения
+ * READ_PHONE_STATE возвращает null, часы уже трактуют -1 как "неизвестно".
+ */
+class PhoneStatusProvider private constructor(private val context: Context) {
+
+    companion object {
+        @Volatile
+        private var INSTANCE: PhoneStatusProvider? = null
+
+        fun getInstance(context: Context): PhoneStatusProvider =
+            INSTANCE ?: synchronized(this) {
+                INSTANCE ?: PhoneStatusProvider(context.applicationContext).also { INSTANCE = it }
+            }
+    }
+
+    data class Snapshot(
+        val signalPercent: Int?,
+        val batteryPercent: Int,
+        val charging: Boolean,
+        val carrier: String,
+    )
+
+    private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+    private var lastSignalLevel: Int? = null
+
+    @Suppress("DEPRECATION")
+    private val phoneStateListener = object : PhoneStateListener() {
+        @Suppress("DEPRECATION")
+        override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
+            lastSignalLevel = signalStrength.level // 0..4
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun start() {
+        if (hasReadPhoneState()) {
+            try {
+                telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
+            } catch (_: SecurityException) {
+                // Разрешение отозвали между проверкой и вызовом — остаёмся с signal=null.
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun stop() {
+        telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_NONE)
+    }
+
+    fun currentSnapshot(): Snapshot {
+        val (batteryPercent, charging) = readBattery()
+        val signalPercent = lastSignalLevel?.let { it * 25 } // 0..4 -> 0/25/50/75/100
+        return Snapshot(
+            signalPercent = signalPercent,
+            batteryPercent = batteryPercent,
+            charging = charging,
+            carrier = telephonyManager.networkOperatorName?.takeIf { it.isNotBlank() } ?: "—",
+        )
+    }
+
+    fun buildStatusPacket(): String {
+        val snap = currentSnapshot()
+        return BleProtocol.phoneStatus(snap.signalPercent, snap.batteryPercent, snap.charging, snap.carrier)
+    }
+
+    private fun readBattery(): Pair<Int, Boolean> {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return -1 to false
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        val percent = if (level >= 0 && scale > 0) (level * 100 / scale) else -1
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        return percent to (plugged != 0)
+    }
+
+    private fun hasReadPhoneState(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) ==
+                PackageManager.PERMISSION_GRANTED
+}
+
+===== ./notifications/WatchNotificationService.kt =====
+package my.k.dharmax.notifications
+
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import my.k.dharmax.ble.BleProtocol
+import my.k.dharmax.ble.WatchTimeSync
+
+class WatchNotificationService : NotificationListenerService() {
+
+    companion object {
+        private const val TAG = "WatchNLS"
+        private fun shortenKey(key: String): String = if (key.length > 30) key.substring(0, 30) else key
+    }
+
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (sbn.isOngoing) return
+        val packageName = sbn.packageName
+        if (packageName == "android" || packageName == "com.android.systemui") return
+
+        // Игнорируем сводное уведомление группы - оно не содержит текста конкретного сообщения.
+        if ((sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val extras = sbn.notification.extras ?: return
+        val appName = getApplicationName(packageName)
+        val notifId = shortenKey(sbn.key)
+        val groupKey = shortenKey(sbn.groupKey ?: packageName)
+        val timestamp = sbn.postTime / 1000
+
+        var title = extras.getCharSequence("android.title")?.toString()?.trim() ?: appName
+        var text = extras.getCharSequence("android.text")?.toString()?.trim() ?: ""
+
+        val messages = extras.getParcelableArray("android.messages")
+        if (!messages.isNullOrEmpty()) {
+            val lastMessage = messages.last()
+            if (lastMessage is android.os.Bundle) {
+                text = lastMessage.getCharSequence("text")?.toString()?.trim() ?: text
+                val sender = lastMessage.getCharSequence("sender")?.toString()?.trim()
+                if (!sender.isNullOrEmpty()) title = sender
+            }
+        }
+
+        if (text.isEmpty()) text = extras.getCharSequence("android.bigText")?.toString()?.trim() ?: ""
+        if (text.isEmpty()) {
+            val textLines = extras.getCharSequenceArray("android.textLines")
+            if (!textLines.isNullOrEmpty()) text = textLines.last().toString().trim()
+        }
+        if (text.isEmpty()) return
+
+        val safeText = if (text.length > 100) text.substring(0, 100) + "..." else text
+        val safeTitle = if (title.length > 30) title.substring(0, 30) + "..." else title
+
+        sendToWatch(BleProtocol.notificationNew(notifId, appName, safeTitle, safeText, groupKey, timestamp))
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        val isGroupSummary = (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY) != 0
+        val payload = if (isGroupSummary) {
+            BleProtocol.notificationDelete(group = shortenKey(sbn.groupKey ?: sbn.packageName))
+        } else {
+            BleProtocol.notificationDelete(id = shortenKey(sbn.key))
+        }
+        sendToWatch(payload)
+    }
+
+    private fun sendToWatch(payload: String) {
+        Log.d(TAG, "Отправка: $payload")
+        val bleSync = WatchTimeSync.getInstance(this)
+        CoroutineScope(Dispatchers.IO).launch { bleSync.sendJson(payload) }
+    }
+
+    private fun getApplicationName(packageName: String): String = try {
+        val appInfo = packageManager.getApplicationInfo(packageName, 0)
+        packageManager.getApplicationLabel(appInfo).toString()
+    } catch (e: Exception) {
+        packageName.substringAfterLast(".")
+    }
+}
+
+===== ./notifications/NotificationActionReceiver.kt =====
+package my.k.dharmax.notifications
+
+import android.Manifest
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import my.k.dharmax.R
+import my.k.dharmax.ble.BleForegroundService
+import my.k.dharmax.ble.BleProtocol
+import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.ui.MainActivity
+
+/**
+ * Обработчик действий из уведомления сервиса часов.
+ * Вынесен в отдельный класс для корректной работы с PendingIntent.
+ */
+class NotificationActionReceiver : BroadcastReceiver() {
+
+    companion object {
+        private const val TAG = "NotifAction"
+        const val ACTION_SYNC_TIME = "my.k.dharmax.ACTION_SYNC_TIME"
+        const val ACTION_SEND_TEST = "my.k.dharmax.ACTION_SEND_TEST"
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    override fun onReceive(context: Context, intent: Intent) {
+        Log.d(TAG, "onReceive: action=${intent.action}")
+
+        if (!hasBlePermissions(context)) {
+            Log.w(TAG, "Нет разрешений BLE")
+            showPermissionErrorNotification(context)
+            return
+        }
+
+        when (intent.action) {
+            ACTION_SYNC_TIME -> CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    WatchTimeSync.getInstance(context).syncTime()
+                    Log.i(TAG, "syncTime completed")
+                } catch (e: SecurityException) {
+                    Log.e(TAG, "SecurityException in syncTime", e)
+                    showPermissionErrorNotification(context)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception in syncTime", e)
+                }
+            }
+
+            ACTION_SEND_TEST -> CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    val payload = BleProtocol.notificationNew(
+                        id = "notif_${System.currentTimeMillis()}",
+                        app = "DharmaX",
+                        title = "Уведомление",
+                        text = "Отправлено из шторки",
+                    )
+                    WatchTimeSync.getInstance(context).sendJson(payload)
+                    Log.i(TAG, "sendTest completed")
+                } catch (e: SecurityException) {
+                    Log.e(TAG, "SecurityException in sendTest", e)
+                    showPermissionErrorNotification(context)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Exception in sendTest", e)
+                }
+            }
+
+            else -> Log.w(TAG, "Неизвестное действие: ${intent.action}")
+        }
+    }
+
+    private fun hasBlePermissions(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val connect = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                    PackageManager.PERMISSION_GRANTED
+            val scan = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+                    PackageManager.PERMISSION_GRANTED
+            connect && scan
+        } else {
+            true
+        }
+
+    private fun showPermissionErrorNotification(context: Context) {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context, 0, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(context, BleForegroundService.CHANNEL_ID)
+            .setContentTitle("DharmaX")
+            .setContentText("Требуется разрешение Bluetooth. Нажмите, чтобы открыть приложение.")
+            .setSmallIcon(R.drawable.ic_watch)
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(9999, notification)
+    }
+}
+
+===== ./notifications/NotificationAccess.kt =====
+package my.k.dharmax.notifications
+
+import android.content.Context
+
+fun isNotificationListenerEnabled(context: Context): Boolean {
+    val packageName = context.packageName
+    val flat = android.provider.Settings.Secure.getString(
+        context.contentResolver,
+        "enabled_notification_listeners",
+    ) ?: return false
+    return flat.contains(packageName)
+}
+

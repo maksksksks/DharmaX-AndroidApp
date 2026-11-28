@@ -21,12 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
-import my.k.dharmax.MainActivity
-import my.k.dharmax.NotificationActionReceiver
-import my.k.dharmax.NotificationActionReceiver.Companion.ACTION_SEND_TEST
-import my.k.dharmax.NotificationActionReceiver.Companion.ACTION_SYNC_TIME
 import my.k.dharmax.R
-import my.k.dharmax.WatchTimeSync
 import my.k.dharmax.notifications.NotificationActionReceiver
 import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SEND_TEST
 import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SYNC_TIME

@@ -10,7 +10,9 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -124,6 +126,8 @@ class WatchTimeSync private constructor(private val context: Context) {
         data class ServicesDiscovered(val gatt: BluetoothGatt) : GattEvent
         data class Disconnected(val status: Int) : GattEvent
         data class WriteResult(val success: Boolean) : GattEvent
+
+        data class DescriptorWritten(val success: Boolean) : GattEvent
     }
 
     enum class LogLevel(val code: Int, val label: String) {
@@ -228,28 +232,19 @@ class WatchTimeSync private constructor(private val context: Context) {
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     Log.w(TAG, "GATT отключено (status=$status, reason=${gattErrorToString(status)})")
-
-                    // Единая стратегия реконнекта: всегда закрываем старый GATT и
-                    // запрашиваем новый через connectGatt(autoConnect=true) — иначе
-                    // Android иногда "теряет" коллбэк после ошибок шифрования и
-                    // создаёт гонку между старым ACL-линком и новым сопряжением.
                     timeCharacteristic = null
                     notifyCharacteristic = null
                     actionCharacteristic = null
                     logCharacteristic = null
-                    try {
-                        gatt.close()
-                    } catch (_: Exception) {
-                    }
+                    try { gatt.close() } catch (_: Exception) {}
                     bluetoothGatt = null
-                    drainGattEvents()
+
+                    // ★ УВЕДОМЛЯЕМ connectToDevice() об ошибке!
+                    gattEvents.trySend(GattEvent.Disconnected(status))
 
                     if (autoReconnectEnabled) {
                         _state.value = BleState.Connecting
-                        scope.launch {
-                            delay(800)
-                            startAutoConnect()
-                        }
+                        scope.launch { delay(800); startAutoConnect() }
                     } else {
                         _state.value = BleState.Idle
                     }
@@ -276,61 +271,83 @@ class WatchTimeSync private constructor(private val context: Context) {
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (descriptor.uuid == BleProtocol.CCCD_UUID) {
                 Log.i(TAG, "CCCD ${descriptor.characteristic.uuid} write status=$status")
+                gattEvents.trySend(GattEvent.DescriptorWritten(status == BluetoothGatt.GATT_SUCCESS))
             }
         }
 
         @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Ошибка обнаружения сервисов: $status")
                 gattEvents.trySend(GattEvent.Disconnected(status))
                 updateError("Ошибка обнаружения сервисов")
                 return
             }
-
             if (!findCharacteristics(gatt)) {
                 updateError("Сервис или характеристика не найдены")
                 gatt.disconnect()
                 return
             }
-
             bluetoothGatt = gatt
-            gatt.requestMtu(512)
 
+            // ★ СРАЗУ отправляем событие — connectToDevice() получает его мгновенно
+            gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
+
+            // Подписки и MTU — в фоне, НЕ блокируя connectToDevice
             scope.launch {
+                gatt.requestMtu(512)
                 delay(600)
-                // Подписки на NOTIFY-характеристики часов: лог-стрим уже был реализован,
-                // характеристика действий (плеер/авто-яркость) раньше не подписывалась вовсе.
+
+                // ★ Проверяем, нужно ли сопряжение
+                val device = gatt.device
+                if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                    Log.i(TAG, "Устройство не сопряжено, инициируем bonding...")
+                    device.createBond()
+                    // Даём время на завершение bonding (PIN-диалог)
+                    var retries = 20
+                    while (retries > 0 && device.bondState != BluetoothDevice.BOND_BONDED) {
+                        delay(500)
+                        retries--
+                    }
+                    if (device.bondState != BluetoothDevice.BOND_BONDED) {
+                        Log.w(TAG, "Bonding не завершился за 10 сек, продолжаем без шифрования")
+                    }
+                }
+
                 subscribeToNotifyCharacteristic(gatt, logCharacteristic, "логов")
                 subscribeToNotifyCharacteristic(gatt, actionCharacteristic, "действий")
-                gattEvents.trySend(GattEvent.ServicesDiscovered(gatt))
+
                 _state.value = BleState.Connected
                 enableAutoReconnect()
             }
         }
 
         @SuppressLint("MissingPermission")
-        private fun subscribeToNotifyCharacteristic(
+        private suspend fun subscribeToNotifyCharacteristic(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic?,
             label: String,
-        ) {
+        ): Boolean {
             if (characteristic == null) {
                 Log.w(TAG, "Характеристика $label недоступна, подписка пропущена")
-                return
+                return true
             }
             if (!gatt.setCharacteristicNotification(characteristic, true)) {
                 Log.e(TAG, "Не удалось включить notify для $label")
-                return
+                return false
             }
-            val cccd = characteristic.descriptors.find { it.uuid == BleProtocol.CCCD_UUID }
-            if (cccd == null) {
+            val cccd = characteristic.descriptors.find { it.uuid == BleProtocol.CCCD_UUID } ?: run {
                 Log.e(TAG, "CCCD дескриптор не найден для $label")
-                return
+                return false
             }
             cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             gatt.writeDescriptor(cccd)
-            Log.i(TAG, "Подписка на уведомления ($label) отправлена")
+            // ← ЖДЁМ onDescriptorWrite перед следующей операцией
+            return withTimeoutOrNull(3_000) {
+                for (event in gattEvents) {
+                    if (event is GattEvent.DescriptorWritten) return@withTimeoutOrNull event.success
+                }
+                false
+            } ?: false
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
@@ -461,6 +478,12 @@ class WatchTimeSync private constructor(private val context: Context) {
     suspend fun syncTime() = writeMutex.withLock {
         val gatt = bluetoothGatt ?: return updateError("Нет подключения")
         val characteristic = timeCharacteristic ?: return updateError("Нет подключения")
+
+        // ★ Ждём шифрования перед записью
+        if (!waitForEncryption(gatt)) {
+            return updateError("Шифрование не установлено")
+        }
+
         try {
             _state.value = BleState.Syncing
             val payload = encodeTimePayload()
@@ -472,11 +495,22 @@ class WatchTimeSync private constructor(private val context: Context) {
             } else {
                 updateError("Ошибка записи в характеристику времени")
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            updateError("Ошибка синхронизации: ${e.message}")
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { updateError("Ошибка синхронизации: ${e.message}") }
+    }
+
+    // ★ Новая вспомогательная функция
+    @SuppressLint("MissingPermission")
+    private suspend fun waitForEncryption(gatt: BluetoothGatt, timeoutMs: Long = 10_000): Boolean {
+        val device = gatt.device
+        if (device.bondState == BluetoothDevice.BOND_BONDED) return true
+        // Если не bonded, ждём
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (device.bondState == BluetoothDevice.BOND_BONDED) return true
+            delay(300)
         }
+        return device.bondState == BluetoothDevice.BOND_BONDED
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -511,18 +545,36 @@ class WatchTimeSync private constructor(private val context: Context) {
                 suspendCancellableCoroutine { cont ->
                     val callback = object : ScanCallback() {
                         override fun onScanResult(callbackType: Int, result: ScanResult) {
-                            val name = result.scanRecord?.deviceName ?: result.device.name
-                            if (name?.equals(BleProtocol.DEVICE_NAME, ignoreCase = true) == true && cont.isActive) {
+                            // ★ Пробуем несколько способов получить имя
+                            val name = result.scanRecord?.deviceName
+                                ?: result.device.name
+                                ?: result.scanRecord?.getServiceData(null)?.let { null }
+
+                            // ★ Также проверяем по UUID сервиса (более надёжно)
+                            val hasOurService = result.scanRecord?.serviceUuids?.any {
+                                it.uuid == BleProtocol.SERVICE_UUID
+                            } ?: false
+
+                            val nameMatch = name?.equals(BleProtocol.DEVICE_NAME, ignoreCase = true) == true
+
+                            if ((nameMatch || hasOurService) && cont.isActive) {
+                                Log.i(TAG, "Найдено устройство: name=$name, addr=${result.device.address}")
                                 cont.resume(result.device)
                             }
                         }
-
                         override fun onScanFailed(errorCode: Int) {
                             Log.e(TAG, "Сканирование не удалось: код $errorCode")
                             if (cont.isActive) cont.resume(null)
                         }
                     }
-                    scanner.startScan(callback)
+                    // ★ Фильтр по имени (если поддерживается)
+                    val filter = ScanFilter.Builder()
+                        .setDeviceName(BleProtocol.DEVICE_NAME)
+                        .build()
+                    val settings = ScanSettings.Builder()
+                        .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                        .build()
+                    scanner.startScan(listOf(filter), settings, callback)
                     cont.invokeOnCancellation { scanner.stopScan(callback) }
                 }
             }
@@ -546,7 +598,8 @@ class WatchTimeSync private constructor(private val context: Context) {
                         gatt.close()
                         return@withTimeoutOrNull null
                     }
-                    is GattEvent.WriteResult -> continue
+                    is GattEvent.WriteResult,
+                    is GattEvent.DescriptorWritten -> continue  // игнорируем
                 }
             }
             null
@@ -600,6 +653,7 @@ class WatchTimeSync private constructor(private val context: Context) {
                     is GattEvent.WriteResult -> return@withTimeoutOrNull event.success
                     is GattEvent.Disconnected -> return@withTimeoutOrNull false
                     is GattEvent.ServicesDiscovered -> continue
+                    is GattEvent.DescriptorWritten -> continue  // игнорируем
                 }
             }
             false
