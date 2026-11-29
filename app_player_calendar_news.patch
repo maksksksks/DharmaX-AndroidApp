@@ -1,0 +1,1161 @@
+diff --git a/composeApp/src/androidMain/AndroidManifest.xml b/composeApp/src/androidMain/AndroidManifest.xml
+index c7ea06b..cb432bd 100644
+--- a/composeApp/src/androidMain/AndroidManifest.xml
++++ b/composeApp/src/androidMain/AndroidManifest.xml
+@@ -25,6 +25,11 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+ 
++    <!-- События календаря (в т.ч. Google-аккаунта) читаются из системного Calendar Provider -->
++    <uses-permission android:name="android.permission.READ_CALENDAR" />
++    <!-- Новости: RSS/Atom по https -->
++    <uses-permission android:name="android.permission.INTERNET" />
++
+     <application
+         android:allowBackup="true"
+         android:icon="@mipmap/ic_launcher"
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
+index 74a3835..acfaa80 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
+@@ -25,6 +25,7 @@ import my.k.dharmax.R
+ import my.k.dharmax.notifications.NotificationActionReceiver
+ import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SEND_TEST
+ import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SYNC_TIME
++import my.k.dharmax.sync.WatchSyncCoordinator
+ import my.k.dharmax.ui.MainActivity
+ 
+ class BleForegroundService : Service() {
+@@ -55,6 +56,7 @@ class BleForegroundService : Service() {
+     @Volatile
+     private var isRunning = false
+     private var stateCollectionJob: Job? = null
++    private var syncCoordinator: WatchSyncCoordinator? = null   // календарь и новости, пока часы подключены
+ 
+     @SuppressLint("UnspecifiedRegisterReceiverFlag")
+     override fun onCreate() {
+@@ -89,6 +91,8 @@ class BleForegroundService : Service() {
+             isRunning = true
+             startForeground(NOTIFICATION_ID, buildNotification("Подключение...", isConnected = false))
+ 
++            syncCoordinator = WatchSyncCoordinator(this, serviceScope).also { it.start() }
++
+             stateCollectionJob?.cancel()
+             stateCollectionJob = serviceScope.launch {
+                 WatchTimeSync.getInstance(this@BleForegroundService)
+@@ -119,6 +123,8 @@ class BleForegroundService : Service() {
+         }
+         actionReceiver = null
+         stateCollectionJob?.cancel()
++        syncCoordinator?.stop()
++        syncCoordinator = null
+         serviceScope.cancel()
+         isRunning = false
+     }
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BlePermissions.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BlePermissions.kt
+index 6e73907..fc85b50 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BlePermissions.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BlePermissions.kt
+@@ -18,6 +18,9 @@ object BlePermissions {
+             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+         }
+ 
++        // Опционально: без него события календаря не попадут на часы.
++        permissions.add(Manifest.permission.READ_CALENDAR)
++
+         // Опционально: без него сигнал в "Статусе телефона" отображается как "неизвестно".
+         permissions.add(Manifest.permission.READ_PHONE_STATE)
+ 
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleProtocol.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleProtocol.kt
+index c4c8c95..107d624 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleProtocol.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleProtocol.kt
+@@ -41,6 +41,10 @@ object BleProtocol {
+     const val ACTION_MEDIA_PLAY_PAUSE = 0x10
+     const val ACTION_MEDIA_NEXT = 0x11
+     const val ACTION_MEDIA_PREV = 0x12
++    const val ACTION_MEDIA_SEEK_BACK = 0x13   // -15 с
++    const val ACTION_MEDIA_SEEK_FWD = 0x14    // +15 с
++    const val ACTION_MEDIA_VOL_UP = 0x15
++    const val ACTION_MEDIA_VOL_DOWN = 0x16
+ 
+     // ---- Типы JSON-пакетов "t" (телефон -> часы) на характеристике CHAR_NOTIFY ----
+     private const val TYPE_NOTIFY_NEW = "n_new"
+@@ -72,13 +76,14 @@ object BleProtocol {
+         text: String,
+         group: String = "",
+         ts: Long = nowSec(),
+-    ): String = packet(TYPE_EVENT_NEW, feedItem(id, calendarName, title, text, group, ts))
++        silent: Boolean = false,
++    ): String = packet(TYPE_EVENT_NEW, feedItem(id, calendarName, title, text, group, ts, silent))
+ 
+     fun eventDelete(id: String? = null, group: String? = null): String =
+         packet(TYPE_EVENT_DEL, deleteItem(id, group))
+ 
+     // -- Новости (news_new) - у часов нет обработчика удаления новости --
+-    fun newsNew(id: String, source: String, title: String, text: String, ts: Long = nowSec()): String =
++    fun newsNew(id: String, source: String, title: String, text: String, ts: Long = nowSec(), silent: Boolean = false): String =
+         packet(
+             TYPE_NEWS_NEW,
+             JSONObject().apply {
+@@ -87,6 +92,7 @@ object BleProtocol {
+                 put("title", title)
+                 put("txt", text)
+                 put("ts", ts)
++                if (silent) put("sil", 1)
+             },
+         )
+ 
+@@ -118,7 +124,8 @@ object BleProtocol {
+     private fun packet(type: String, data: JSONObject): String =
+         JSONObject().put("t", type).put("d", data).toString()
+ 
+-    private fun feedItem(id: String, app: String, title: String, text: String, group: String, ts: Long) =
++    // silent = фоновая синхронизация: часы не вибрируют (иначе 30 событий при подключении = 30 вибраций)
++    private fun feedItem(id: String, app: String, title: String, text: String, group: String, ts: Long, silent: Boolean = false) =
+         JSONObject().apply {
+             put("id", id)
+             put("app", app)
+@@ -126,6 +133,7 @@ object BleProtocol {
+             put("txt", text)
+             put("ts", ts)
+             if (group.isNotEmpty()) put("grp", group)
++            if (silent) put("sil", 1)
+         }
+ 
+     private fun deleteItem(id: String?, group: String?) =
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
+index 2d29a33..fdd9b46 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
+@@ -2,10 +2,12 @@ package my.k.dharmax.media
+ 
+ import android.content.ComponentName
+ import android.content.Context
++import android.media.AudioManager
+ import android.media.MediaMetadata
+ import android.media.session.MediaController
+ import android.media.session.MediaSessionManager
+ import android.media.session.PlaybackState
++import android.os.SystemClock
+ import android.util.Log
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+@@ -31,6 +33,7 @@ class MediaControlHandler private constructor(private val context: Context) {
+ 
+     companion object {
+         private const val TAG = "MediaControlHandler"
++        private const val SEEK_STEP_MS = 15_000L
+ 
+         @Volatile
+         private var INSTANCE: MediaControlHandler? = null
+@@ -98,6 +101,10 @@ class MediaControlHandler private constructor(private val context: Context) {
+                     BleProtocol.ACTION_MEDIA_PLAY_PAUSE -> togglePlayPause()
+                     BleProtocol.ACTION_MEDIA_NEXT -> skipNext()
+                     BleProtocol.ACTION_MEDIA_PREV -> skipPrevious()
++                    BleProtocol.ACTION_MEDIA_SEEK_BACK -> seekBy(-SEEK_STEP_MS)
++                    BleProtocol.ACTION_MEDIA_SEEK_FWD -> seekBy(SEEK_STEP_MS)
++                    BleProtocol.ACTION_MEDIA_VOL_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
++                    BleProtocol.ACTION_MEDIA_VOL_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+                 }
+             }
+         }
+@@ -117,6 +124,32 @@ class MediaControlHandler private constructor(private val context: Context) {
+         activeController?.transportControls?.skipToPrevious()
+     }
+ 
++    /** Перемотка на [deltaMs] от ТЕКУЩЕЙ позиции (система отдаёт точку отсчёта, поэтому позиция экстраполируется). */
++    fun seekBy(deltaMs: Long) {
++        val c = activeController ?: return
++        val st = c.playbackState ?: return
++        var pos = st.position
++        if (pos == PlaybackState.PLAYBACK_POSITION_UNKNOWN) return
++        if (st.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0) {
++            pos += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) * st.playbackSpeed).toLong()
++        }
++        val dur = c.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
++        var target = pos + deltaMs
++        if (dur > 0) target = target.coerceAtMost(dur)
++        c.transportControls.seekTo(target.coerceAtLeast(0))
++    }
++
++    /** Удалённое воспроизведение (Cast) регулирует сама сессия, локальное - громкость потока музыки. */
++    fun adjustVolume(direction: Int) {
++        val c = activeController
++        if (c?.playbackInfo?.playbackType == MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE) {
++            c.adjustVolume(direction, 0)
++        } else {
++            (context.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
++                .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
++        }
++    }
++
+     /** JSON для ручной отправки на часы (кнопка "Отправить состояние" на экране плеера). */
+     fun buildStatePacket(): String {
+         val snap = _snapshot.value
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarPlanner.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarPlanner.kt
+new file mode 100644
+index 0000000..eafd797
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarPlanner.kt
+@@ -0,0 +1,55 @@
++package my.k.dharmax.sync
++
++import java.text.SimpleDateFormat
++import java.util.Locale
++import java.util.TimeZone
++
++/** Один экземпляр события из Calendar Provider (у повторяющегося события - по строке на каждое вхождение). */
++data class CalendarRow(
++    val eventId: Long, val title: String?, val beginMs: Long, val endMs: Long, val allDay: Boolean, val location: String?,
++)
++
++/** Событие, готовое к отправке (поля уже уложены в лимиты прошивки). */
++data class PlannedEvent(val id: String, val title: String, val text: String, val tsLocal: Long)
++
++/** Какие события отправить и что удалить. Чистая логика, без Android API. */
++object CalendarPlanner {
++    /** Столько событий держит кольцо на часах: больше слать незачем. */
++    const val MAX_EVENTS = 30
++    const val SOURCE_NAME = "Календарь"
++
++    /** Ближайшие события по возрастанию начала: кольцо на часах хранит порядок прихода. */
++    fun plan(rows: List<CalendarRow>, tz: TimeZone, max: Int = MAX_EVENTS): List<PlannedEvent> =
++        rows.sortedBy { it.beginMs }.take(max).map { r ->
++            PlannedEvent(
++                id = WatchText.truncateUtf8("${r.eventId}:${r.beginMs}", WatchText.MAX_ID),
++                title = WatchText.truncateUtf8(r.title?.takeIf { it.isNotBlank() } ?: "(без названия)", WatchText.MAX_TITLE),
++                text = WatchText.truncateUtf8(describe(r, tz), WatchText.MAX_TEXT),
++                // Событие "на весь день" хранится как полночь UTC: пояс прибавлять нельзя, иначе уедет дата
++                tsLocal = if (r.allDay) r.beginMs / 1000L else WatchText.localSeconds(r.beginMs, tz),
++            )
++        }
++
++    private fun describe(r: CalendarRow, tz: TimeZone): String {
++        val loc = r.location?.trim().orEmpty()
++        val time = if (r.allDay) "Весь день" else {
++            val f = SimpleDateFormat("HH:mm", Locale.getDefault()).apply { timeZone = tz }
++            "${f.format(r.beginMs)}–${f.format(r.endMs)}"
++        }
++        return if (loc.isEmpty()) time else "$time · $loc"
++    }
++
++    data class Diff(val removedIds: List<String>, val changed: Boolean)
++
++    /**
++     * [delivered]: id -> хэш доставленного набора (null - слать всё, например после переподключения).
++     * При любом изменении переотправляется ВЕСЬ набор по порядку: часы при повторе id переносят запись
++     * в конец кольца, и порядок остаётся хронологическим.
++     */
++    fun diff(delivered: Map<String, Int>?, planned: List<PlannedEvent>): Diff {
++        if (delivered == null) return Diff(emptyList(), true)
++        val now = planned.associate { it.id to it.hashCode() }
++        val removed = delivered.keys.filter { it !in now }
++        return Diff(removed, removed.isNotEmpty() || now != delivered)
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarSync.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarSync.kt
+new file mode 100644
+index 0000000..fc989a5
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/CalendarSync.kt
+@@ -0,0 +1,144 @@
++package my.k.dharmax.sync
++
++import android.Manifest
++import android.content.ContentUris
++import android.content.Context
++import android.content.pm.PackageManager
++import android.database.ContentObserver
++import android.os.Handler
++import android.os.Looper
++import android.provider.CalendarContract
++import android.provider.CalendarContract.Instances as I
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.launch
++import my.k.dharmax.ble.BleProtocol
++import java.util.Calendar
++import java.util.TimeZone
++
++/**
++ * События календаря -> экран событий и календарь на часах.
++ * Источник - системный Calendar Provider: в нём уже лежат календари Google-аккаунта (их синхронизирует
++ * штатное приложение), поэтому не нужны ни OAuth, ни сеть, ни Google Play Services.
++ *
++ * Без опросов: запрос при подключении, при изменении календаря (ContentObserver, склейка 3 с) и раз в 6 ч.
++ * Если ничего не изменилось, в эфир не уходит ни байта.
++ */
++class CalendarSync(
++    private val context: Context,
++    private val scope: CoroutineScope,
++    private val send: suspend (String) -> Boolean,
++) {
++    private companion object {
++        const val TAG = "CalendarSync"
++        const val WINDOW_DAYS = 45
++        const val DEBOUNCE_MS = 3_000L
++        const val RETRY_MS = 60_000L
++        const val REFRESH_MS = 6 * 60 * 60 * 1000L
++    }
++
++    private val handler = Handler(Looper.getMainLooper())
++    private var running = false
++    private var job: Job? = null
++
++    // id -> хэш доставленного на часы набора; null - слать всё (новое соединение / сбой доставки)
++    @Volatile private var delivered: Map<String, Int>? = null
++    // id, которые часы когда-либо получали: чтобы удалить события, пропавшие, пока связи не было
++    @Volatile private var everSent: Set<String> = emptySet()
++
++    private val observer = object : ContentObserver(handler) {
++        override fun onChange(selfChange: Boolean) = schedule(DEBOUNCE_MS)
++    }
++    private val syncRunnable = Runnable { sync() }
++    private val refreshRunnable = object : Runnable {
++        override fun run() {
++            if (!running) return
++            sync()
++            handler.postDelayed(this, REFRESH_MS)
++        }
++    }
++
++    fun start() {
++        if (running) return
++        if (context.checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
++            Log.w(TAG, "Нет разрешения READ_CALENDAR: события не синхронизируются")
++            return
++        }
++        running = true
++        delivered = null                                    // часы могли перезагрузиться
++        context.contentResolver.registerContentObserver(CalendarContract.CONTENT_URI, true, observer)
++        schedule(0)
++        handler.postDelayed(refreshRunnable, REFRESH_MS)
++    }
++
++    fun stop() {
++        if (!running) return
++        running = false
++        handler.removeCallbacks(syncRunnable)
++        handler.removeCallbacks(refreshRunnable)
++        runCatching { context.contentResolver.unregisterContentObserver(observer) }
++        job?.cancel()
++        job = null
++    }
++
++    private fun schedule(delayMs: Long) {
++        if (!running) return
++        handler.removeCallbacks(syncRunnable)
++        handler.postDelayed(syncRunnable, delayMs)
++    }
++
++    private fun sync() {
++        if (!running) return
++        job?.cancel()
++        job = scope.launch(Dispatchers.IO) {
++            val planned = try {
++                CalendarPlanner.plan(queryRows(System.currentTimeMillis()), TimeZone.getDefault())
++            } catch (e: SecurityException) {
++                Log.w(TAG, "Доступ к календарю отозван"); return@launch
++            }
++            val diff = CalendarPlanner.diff(delivered, planned)
++            if (!diff.changed) return@launch
++
++            val plannedIds = planned.map { it.id }.toSet()
++            val toDelete = (diff.removedIds + everSent.filter { it !in plannedIds }).toSet()
++            var ok = true
++            for (id in toDelete) if (!send(BleProtocol.eventDelete(id = id))) { ok = false; break }
++            if (ok) for (e in planned) {
++                val json = WatchText.fitText(e.text) {
++                    BleProtocol.eventNew(id = e.id, calendarName = CalendarPlanner.SOURCE_NAME, title = e.title, text = it, ts = e.tsLocal, silent = true)
++                }
++                if (!send(json)) { ok = false; break }
++            }
++            if (ok) {
++                delivered = planned.associate { it.id to it.hashCode() }
++                everSent = plannedIds
++                Log.i(TAG, "Календарь: ${planned.size} событий, удалено ${toDelete.size}")
++            } else {
++                delivered = null
++                handler.post { schedule(RETRY_MS) }
++            }
++        }
++    }
++
++    private fun queryRows(nowMs: Long): List<CalendarRow> {
++        val start = Calendar.getInstance().apply {
++            timeInMillis = nowMs
++            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
++        }.timeInMillis
++        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
++            ContentUris.appendId(it, start)
++            ContentUris.appendId(it, start + WINDOW_DAYS * 24L * 60 * 60 * 1000)
++        }.build()
++        val projection = arrayOf(I.EVENT_ID, I.TITLE, I.BEGIN, I.END, I.ALL_DAY, I.EVENT_LOCATION, I.SELF_ATTENDEE_STATUS)
++        val rows = ArrayList<CalendarRow>()
++        context.contentResolver.query(uri, projection, null, null, "${I.BEGIN} ASC")?.use { c ->
++            while (c.moveToNext()) {
++                if (c.getInt(6) == CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED) continue   // отклонённые не нужны
++                rows += CalendarRow(c.getLong(0), c.getString(1), c.getLong(2), c.getLong(3), c.getInt(4) == 1, c.getString(5))
++            }
++        }
++        return rows
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsFetcher.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsFetcher.kt
+new file mode 100644
+index 0000000..5f82bfd
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsFetcher.kt
+@@ -0,0 +1,60 @@
++package my.k.dharmax.sync
++
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.net.HttpURLConnection
++import java.net.URL
++
++/**
++ * Скачивание ленты (чистый java.net). Условный GET (ETag / Last-Modified): неизменившаяся лента
++ * отвечает 304 без тела, ничего не разбирается. Размер ответа ограничен, http запрещён.
++ */
++class NewsFetcher(
++    private val allowCleartext: Boolean = false,      // только для тестов
++    private val connectTimeoutMs: Int = 10_000,
++    private val readTimeoutMs: Int = 15_000,
++    private val maxBytes: Int = 1_000_000,
++) {
++    sealed class Result {
++        object NotModified : Result()
++        class Body(val bytes: ByteArray) : Result()
++    }
++
++    private data class Validators(val etag: String?, val lastModified: String?)
++    private val validators = HashMap<String, Validators>()
++
++    @Throws(IOException::class)
++    fun fetch(url: String): Result {
++        val u = URL(url)
++        if (u.protocol != "https" && !(allowCleartext && u.protocol == "http")) throw IOException("Разрешены только https-ленты: $url")
++        val conn = u.openConnection() as HttpURLConnection
++        try {
++            conn.connectTimeout = connectTimeoutMs
++            conn.readTimeout = readTimeoutMs
++            conn.setRequestProperty("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml, */*")
++            conn.setRequestProperty("User-Agent", "DharmaX/1.0")
++            validators[url]?.let { v ->
++                v.etag?.let { conn.setRequestProperty("If-None-Match", it) }
++                v.lastModified?.let { conn.setRequestProperty("If-Modified-Since", it) }
++            }
++            val code = conn.responseCode
++            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) return Result.NotModified
++            if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code для $url")
++
++            val out = ByteArrayOutputStream()
++            conn.inputStream.use { input ->
++                val buf = ByteArray(8192)
++                while (true) {
++                    val n = input.read(buf)
++                    if (n < 0) break
++                    if (out.size() + n > maxBytes) throw IOException("Лента больше $maxBytes байт: $url")
++                    out.write(buf, 0, n)
++                }
++            }
++            validators[url] = Validators(conn.getHeaderField("ETag"), conn.getHeaderField("Last-Modified"))
++            return Result.Body(out.toByteArray())
++        } finally {
++            conn.disconnect()
++        }
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsPlanner.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsPlanner.kt
+new file mode 100644
+index 0000000..819ef1f
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsPlanner.kt
+@@ -0,0 +1,130 @@
++package my.k.dharmax.sync
++
++import org.xml.sax.Attributes
++import org.xml.sax.InputSource
++import org.xml.sax.helpers.DefaultHandler
++import java.io.InputStream
++import java.text.SimpleDateFormat
++import java.util.Locale
++import java.util.TimeZone
++import javax.xml.parsers.SAXParserFactory
++
++data class NewsItem(val guid: String, val title: String, val summary: String, val tsMs: Long, val source: String) {
++    /** Короткий стабильный id (поле id на часах - 63 байта). */
++    val id: String get() = "n" + Integer.toHexString(guid.hashCode())
++}
++
++data class ParsedFeed(val title: String, val items: List<NewsItem>)
++
++/** Новость, готовая к отправке (поля уже уложены в лимиты прошивки). */
++data class PlannedNews(val id: String, val source: String, val title: String, val text: String, val tsLocal: Long)
++
++/** Разбор RSS 2.0 / Atom потоковым SAX (без дерева в памяти) и подготовка новостей. Без Android API. */
++object NewsPlanner {
++    const val MAX_NEWS = 15
++
++    fun parseFeed(input: InputStream, nowMs: Long = System.currentTimeMillis()): ParsedFeed {
++        val h = FeedHandler(nowMs)
++        SAXParserFactory.newInstance().apply { isNamespaceAware = false }.newSAXParser().parse(InputSource(input), h)
++        return ParsedFeed(h.channelTitle, h.items.map { it.copy(source = h.channelTitle) })
++    }
++
++    private class FeedHandler(private val nowMs: Long) : DefaultHandler() {
++        var channelTitle = ""
++        val items = ArrayList<NewsItem>()
++        private val buf = StringBuilder()
++        private var inItem = false
++        private var title = ""; private var summary = ""; private var date = ""; private var guid = ""; private var link = ""
++
++        override fun startElement(uri: String?, localName: String?, qName: String, attrs: Attributes) {
++            val name = qName.lowercase()
++            if (name == "item" || name == "entry") { inItem = true; title = ""; summary = ""; date = ""; guid = ""; link = "" }
++            if (inItem && name == "link") {                       // Atom: ссылка в атрибуте href
++                val href = attrs.getValue("href"); val rel = attrs.getValue("rel")
++                if (href != null && (rel == null || rel == "alternate") && link.isEmpty()) link = href
++            }
++            buf.setLength(0)
++        }
++
++        override fun characters(ch: CharArray, start: Int, length: Int) {
++            if (buf.length < 64 * 1024) buf.append(ch, start, length)
++        }
++
++        override fun endElement(uri: String?, localName: String?, qName: String) {
++            val name = qName.lowercase()
++            val text = buf.toString().trim()
++            if (inItem) {
++                when (name) {
++                    "title" -> title = text
++                    "description", "summary" -> if (summary.isEmpty()) summary = text
++                    "pubdate", "published", "updated", "dc:date" -> if (date.isEmpty()) date = text
++                    "guid", "id" -> guid = text
++                    "link" -> if (link.isEmpty()) link = text
++                    "item", "entry" -> {
++                        inItem = false
++                        val key = guid.ifEmpty { link.ifEmpty { title } }
++                        if (key.isNotEmpty() && title.isNotEmpty()) items += NewsItem(key, title, summary, parseDate(date) ?: nowMs, "")
++                    }
++                }
++            } else if (name == "title" && channelTitle.isEmpty()) channelTitle = text
++            buf.setLength(0)
++        }
++    }
++
++    private val RFC822 = arrayOf(
++        "EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz", "dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm Z",
++    )
++
++    /** RFC-822 (RSS) и ISO-8601 (Atom); null - не распознано. */
++    fun parseDate(raw: String): Long? {
++        val s = raw.trim()
++        if (s.isEmpty()) return null
++        if (s.length >= 10 && s[0].isDigit() && s[4] == '-') {
++            var t = s.replace(Regex("\\.\\d+"), "")       // шаблон "X" есть только с API 24, поэтому приводим к виду +0300
++            t = if (t.endsWith("Z") || t.endsWith("z")) t.dropLast(1) + "+0000" else t.replace(Regex("([+-]\\d\\d):(\\d\\d)$"), "$1$2")
++            if (t.length == 10) t += "T00:00:00+0000"
++            return runCatching { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).parse(t)?.time }.getOrNull()
++        }
++        for (p in RFC822) runCatching { SimpleDateFormat(p, Locale.US).parse(s) }.getOrNull()?.let { return it.time }
++        return null
++    }
++
++    private val TAGS = Regex("<[^>]*>")
++    private val SPACES = Regex("\\s+")
++    private val ENTITY = Regex("&(#x[0-9a-fA-F]+|#\\d+|[a-zA-Z]+);")
++
++    /** Убирает HTML-разметку и сущности из описания, схлопывает пробелы. */
++    fun cleanText(html: String): String {
++        val decoded = ENTITY.replace(TAGS.replace(html, " ")) { m ->
++            val e = m.groupValues[1]
++            when {
++                e.startsWith("#x") -> e.drop(2).toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: " "
++                e.startsWith("#") -> e.drop(1).toIntOrNull()?.let { String(Character.toChars(it)) } ?: " "
++                else -> when (e) {
++                    "amp" -> "&"; "lt" -> "<"; "gt" -> ">"; "quot" -> "\""; "apos" -> "'"; "nbsp" -> " "
++                    "laquo" -> "«"; "raquo" -> "»"; "mdash" -> "—"; "ndash" -> "–"; else -> " "
++                }
++            }
++        }
++        return SPACES.replace(decoded, " ").trim()
++    }
++
++    /**
++     * Свежие [max] новостей ОТ СТАРЫХ К НОВЫМ (самая свежая оказывается внизу ленты на часах).
++     * Заголовок прошивки - 63 байта (~31 русская буква): если не влезает, он целиком уходит в текст
++     * (159 байт), а заголовок остаётся пустым - так читается вся новость, а не обрубок.
++     */
++    fun plan(items: List<NewsItem>, tz: TimeZone, max: Int = MAX_NEWS): List<PlannedNews> =
++        items.distinctBy { it.id }.sortedByDescending { it.tsMs }.take(max).sortedBy { it.tsMs }.map { n ->
++            val headline = cleanText(n.title)
++            val summary = cleanText(n.summary)
++            val fits = WatchText.utf8Size(headline) <= WatchText.MAX_TITLE
++            PlannedNews(
++                id = n.id,
++                source = WatchText.truncateUtf8(n.source, WatchText.MAX_APP),
++                title = if (fits) headline else "",
++                text = WatchText.truncateUtf8(if (fits) summary else headline, WatchText.MAX_TEXT),
++                tsLocal = WatchText.localSeconds(n.tsMs, tz),
++            )
++        }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSettings.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSettings.kt
+new file mode 100644
+index 0000000..56ea79e
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSettings.kt
+@@ -0,0 +1,26 @@
++package my.k.dharmax.sync
++
++import android.content.Context
++
++/** Список RSS/Atom-лент (по одной https-ссылке в строке) в SharedPreferences. */
++object NewsSettings {
++    private const val PREFS = "news"
++    private const val KEY_FEEDS = "feeds"
++    const val MAX_FEEDS = 5
++
++    /** Лента по умолчанию (нейтральный пример); меняется на экране управления. */
++    const val DEFAULT_FEEDS = "https://feeds.bbci.co.uk/russian/rss.xml"
++
++    fun feedsText(context: Context): String =
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_FEEDS, DEFAULT_FEEDS) ?: DEFAULT_FEEDS
++
++    fun setFeedsText(context: Context, text: String) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_FEEDS, text).apply()
++    }
++
++    fun feeds(context: Context): List<String> = parse(feedsText(context))
++
++    /** Только https, без повторов, не больше [MAX_FEEDS] (каждая лента - отдельный запрос). */
++    fun parse(text: String): List<String> =
++        text.lines().map { it.trim() }.filter { it.startsWith("https://") && it.length > 12 }.distinct().take(MAX_FEEDS)
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSync.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSync.kt
+new file mode 100644
+index 0000000..3a96bd2
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/NewsSync.kt
+@@ -0,0 +1,95 @@
++package my.k.dharmax.sync
++
++import android.content.Context
++import android.os.Handler
++import android.os.Looper
++import android.util.Log
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.launch
++import my.k.dharmax.ble.BleProtocol
++import java.util.TimeZone
++
++/**
++ * Новости (RSS/Atom) -> экран новостей на часах. Опрос раз в 30 мин и только пока часы подключены;
++ * условные запросы (304 без тела); на часы уходят только НОВЫЕ новости; после сбоя - повтор через 10 мин.
++ */
++class NewsSync(
++    private val context: Context,
++    private val scope: CoroutineScope,
++    private val send: suspend (String) -> Boolean,
++) {
++    private companion object {
++        const val TAG = "NewsSync"
++        const val INTERVAL_MS = 30 * 60 * 1000L
++        const val RETRY_MS = 10 * 60 * 1000L
++    }
++
++    private val handler = Handler(Looper.getMainLooper())
++    private val fetcher = NewsFetcher()
++    private var running = false
++    private var job: Job? = null
++
++    // Разобранные ленты по ссылкам: нужны, когда сервер ответил 304 (тела нет, а новости остаются в плане)
++    private val cache = HashMap<String, List<NewsItem>>()
++    @Volatile private var delivered: Set<String>? = null     // id отправленных новостей; null - слать всё заново
++
++    private val tick = Runnable { refresh() }
++
++    fun start() {
++        if (running) return
++        running = true
++        delivered = null
++        refreshNow()
++    }
++
++    fun stop() {
++        running = false
++        handler.removeCallbacks(tick)
++        job?.cancel()
++        job = null
++    }
++
++    /** Обновить сейчас (например, после смены списка лент). */
++    fun refreshNow() {
++        if (!running) return
++        handler.removeCallbacks(tick)
++        handler.post(tick)
++    }
++
++    private fun refresh() {
++        if (!running) return
++        job?.cancel()
++        job = scope.launch(Dispatchers.IO) {
++            val feeds = NewsSettings.feeds(context)
++            cache.keys.retainAll(feeds.toSet())
++            var failed = false
++            for (url in feeds) {
++                try {
++                    when (val r = fetcher.fetch(url)) {
++                        is NewsFetcher.Result.NotModified -> Unit
++                        is NewsFetcher.Result.Body -> cache[url] = NewsPlanner.parseFeed(r.bytes.inputStream()).items
++                    }
++                } catch (e: Exception) {
++                    failed = true
++                    Log.w(TAG, "Лента недоступна: $url (${e.message})")
++                }
++            }
++            val planned = NewsPlanner.plan(cache.values.flatten(), TimeZone.getDefault())
++            val known = delivered
++            val fresh = if (known == null) planned else planned.filter { it.id !in known }
++
++            var ok = true
++            for (n in fresh) {                                   // от старых к новым
++                val json = WatchText.fitText(n.text) {
++                    BleProtocol.newsNew(id = n.id, source = n.source, title = n.title, text = it, ts = n.tsLocal, silent = true)
++                }
++                if (!send(json)) { ok = false; break }
++            }
++            delivered = if (ok) planned.map { it.id }.toSet() else null
++            if (ok && fresh.isNotEmpty()) Log.i(TAG, "Новостей отправлено: ${fresh.size}")
++            handler.post { if (running) handler.postDelayed(tick, if (failed || !ok) RETRY_MS else INTERVAL_MS) }
++        }
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt
+new file mode 100644
+index 0000000..2283e9e
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt
+@@ -0,0 +1,49 @@
++package my.k.dharmax.sync
++
++import android.content.Context
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.flow.MutableSharedFlow
++import kotlinx.coroutines.flow.SharedFlow
++import kotlinx.coroutines.flow.asSharedFlow
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.launch
++import my.k.dharmax.ble.WatchTimeSync
++
++/**
++ * Запускает синхронизацию календаря и новостей, пока часы подключены, и останавливает при потере связи.
++ * Живёт в [my.k.dharmax.ble.BleForegroundService].
++ */
++class WatchSyncCoordinator(context: Context, private val scope: CoroutineScope) {
++
++    companion object {
++        private val _newsRefresh = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
++        private val newsRefresh: SharedFlow<Unit> = _newsRefresh.asSharedFlow()
++
++        /** Просьба обновить новости сразу (после смены списка лент). */
++        fun requestNewsRefresh() { _newsRefresh.tryEmit(Unit) }
++    }
++
++    private val watch = WatchTimeSync.getInstance(context)
++    private val send: suspend (String) -> Boolean = { watch.sendJson(it) }
++    private val calendar = CalendarSync(context, scope, send)
++    private val news = NewsSync(context, scope, send)
++    private val jobs = ArrayList<Job>()
++
++    fun start() {
++        jobs += scope.launch {
++            watch.state.map { watch.isConnected }.distinctUntilChanged().collect { connected ->
++                if (connected) { calendar.start(); news.start() } else { calendar.stop(); news.stop() }
++            }
++        }
++        jobs += scope.launch { newsRefresh.collect { news.refreshNow() } }
++    }
++
++    fun stop() {
++        jobs.forEach { it.cancel() }
++        jobs.clear()
++        calendar.stop()
++        news.stop()
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchText.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchText.kt
+new file mode 100644
+index 0000000..f08dce9
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchText.kt
+@@ -0,0 +1,62 @@
++package my.k.dharmax.sync
++
++import java.util.TimeZone
++
++/** Лимиты полей прошивки и текстовые утилиты. Чистый Kotlin - покрыт юнит-тестами. */
++object WatchText {
++    // Размеры буферов notify_data в прошивке минус NUL
++    const val MAX_ID = 63
++    const val MAX_APP = 49
++    const val MAX_TITLE = 63
++    const val MAX_TEXT = 159
++    const val MAX_PACKET_BYTES = 500          // прошивка читает до 512
++
++    /** Время в формате часов: UTC-секунды + смещение пояса (так же, как при синхронизации времени). */
++    fun localSeconds(utcMs: Long, tz: TimeZone = TimeZone.getDefault()): Long =
++        utcMs / 1000L + tz.getOffset(utcMs) / 1000L
++
++    fun utf8Size(s: String): Int {
++        var n = 0
++        var i = 0
++        while (i < s.length) {
++            val cp = s.codePointAt(i)
++            n += utf8Size(cp)
++            i += Character.charCount(cp)
++        }
++        return n
++    }
++
++    private fun utf8Size(cp: Int) = when { cp < 0x80 -> 1; cp < 0x800 -> 2; cp < 0x10000 -> 3; else -> 4 }
++
++    /** Обрезает до [maxBytes] байт UTF-8, не разрывая символ; при обрезке дописывает "..." (шрифт часов не имеет "…"). */
++    fun truncateUtf8(s: String, maxBytes: Int): String {
++        if (utf8Size(s) <= maxBytes) return s
++        val budget = maxBytes - 3
++        if (budget <= 0) return "...".take(maxBytes)
++        val sb = StringBuilder()
++        var used = 0
++        var i = 0
++        while (i < s.length) {
++            val cp = s.codePointAt(i)
++            val n = utf8Size(cp)
++            if (used + n > budget) break
++            sb.appendCodePoint(cp)
++            used += n
++            i += Character.charCount(cp)
++        }
++        return sb.append("...").toString()
++    }
++
++    /**
++     * Строит пакет [build] из текста, сокращая текст, пока пакет (после JSON-экранирования, которое
++     * удлиняет строку) не уложится в [MAX_PACKET_BYTES].
++     */
++    fun fitText(text: String, build: (String) -> String): String {
++        var budget = MAX_TEXT
++        while (true) {
++            val json = build(truncateUtf8(text, budget))
++            if (utf8Size(json) <= MAX_PACKET_BYTES || budget <= 8) return json
++            budget = budget * 3 / 4
++        }
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/DharmaXApp.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/DharmaXApp.kt
+index 6cb7c15..7cb8769 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/DharmaXApp.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/DharmaXApp.kt
+@@ -66,7 +66,7 @@ fun DharmaXApp(
+         // READ_PHONE_STATE опционален - без него сигнал в "Статусе телефона" просто
+         // отображается как "неизвестно", это не блокирует подключение к часам.
+         val requiredGranted = BlePermissions.getRequiredPermissions()
+-            .filterNot { it == android.Manifest.permission.READ_PHONE_STATE }
++            .filterNot { it == android.Manifest.permission.READ_PHONE_STATE || it == android.Manifest.permission.READ_CALENDAR }
+             .all { result[it] == true }
+         if (requiredGranted) {
+             scope.launch { watchSync.scanAndConnect() }
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/screens/ControlScreen.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/screens/ControlScreen.kt
+index ba77eac..8d512d2 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/screens/ControlScreen.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/screens/ControlScreen.kt
+@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
+ import androidx.compose.material3.ButtonDefaults
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.OutlinedTextField
+ import androidx.compose.material3.Surface
+ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+@@ -37,6 +38,8 @@ import kotlinx.coroutines.launch
+ import my.k.dharmax.ble.BleForegroundService
+ import my.k.dharmax.ble.BleProtocol
+ import my.k.dharmax.ble.WatchTimeSync
++import my.k.dharmax.sync.NewsSettings
++import my.k.dharmax.sync.WatchSyncCoordinator
+ import my.k.dharmax.notifications.isNotificationListenerEnabled
+ 
+ @Composable
+@@ -143,6 +146,8 @@ fun ControlScreen(
+ 
+         NotificationAccessRow(context)
+ 
++        NewsFeedsRow(context)
++
+         Spacer(Modifier.height(20.dp))
+         TestPacketsSection(watchSync = watchSync, scope = scope, enabled = isConnected)
+ 
+@@ -179,6 +184,27 @@ private fun NotificationAccessRow(context: Context) {
+     }
+ }
+ 
++/** RSS/Atom-ленты для экрана новостей на часах: по одной https-ссылке в строке. */
++@Composable
++private fun NewsFeedsRow(context: Context) {
++    var text by remember { mutableStateOf(NewsSettings.feedsText(context)) }
++    Spacer(Modifier.height(12.dp))
++    Text(
++        "Новости: RSS-ленты (https, по одной в строке, до ${NewsSettings.MAX_FEEDS})",
++        style = MaterialTheme.typography.bodySmall,
++    )
++    Spacer(Modifier.height(4.dp))
++    OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), minLines = 2)
++    Spacer(Modifier.height(4.dp))
++    OutlinedButton(
++        onClick = {
++            NewsSettings.setFeedsText(context, text)
++            WatchSyncCoordinator.requestNewsRefresh()
++        },
++        modifier = Modifier.fillMaxWidth().height(48.dp),
++    ) { Text("Сохранить ленты") }
++}
++
+ /** Кнопки ручной отправки тестовых пакетов каждого типа — для проверки протокола без реальных данных. */
+ @Composable
+ private fun TestPacketsSection(watchSync: WatchTimeSync, scope: CoroutineScope, enabled: Boolean) {
+diff --git a/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/NewsTest.kt b/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/NewsTest.kt
+new file mode 100644
+index 0000000..a092a62
+--- /dev/null
++++ b/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/NewsTest.kt
+@@ -0,0 +1,132 @@
++package my.k.dharmax.sync
++
++import com.sun.net.httpserver.HttpServer
++import java.io.IOException
++import java.net.InetSocketAddress
++import java.util.TimeZone
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++import kotlin.test.assertTrue
++import kotlin.test.assertFalse
++
++class NewsTest {
++    private val utc = TimeZone.getTimeZone("UTC")
++
++    private val rss = """<?xml version="1.0" encoding="UTF-8"?>
++<rss version="2.0"><channel><title>Тест Новости</title>
++<item><title>Первая &amp; главная</title><link>https://x/1</link><guid>g1</guid>
++<pubDate>Tue, 14 Nov 2023 22:13:20 +0000</pubDate>
++<description><![CDATA[<p>Описание <b>с тегами</b>&nbsp;и &laquo;кавычками&raquo;</p>]]></description></item>
++<item><title>Вторая</title><link>https://x/2</link><pubDate>Wed, 15 Nov 2023 10:00:00 GMT</pubDate><description>Кратко</description></item>
++<item><title></title><guid>empty</guid></item>
++</channel></rss>"""
++
++    private val atom = """<?xml version="1.0"?>
++<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom лента</title>
++<entry><title>Запись</title><id>urn:1</id><link rel="alternate" href="https://a/1"/><updated>2023-11-15T01:13:20+03:00</updated><summary>Текст</summary></entry>
++</feed>"""
++
++    @Test fun parsesRss() {
++        val f = NewsPlanner.parseFeed(rss.byteInputStream(), nowMs = 5)
++        assertEquals("Тест Новости", f.title)
++        assertEquals(2, f.items.size)                      // пустой заголовок отброшен
++        assertEquals("Первая & главная", f.items[0].title)
++        assertEquals("g1", f.items[0].guid)
++        assertEquals("https://x/2", f.items[1].guid)       // нет guid -> ссылка
++        assertEquals("Тест Новости", f.items[0].source)
++        assertEquals(1_700_000_000_000L, f.items[0].tsMs)
++    }
++
++    @Test fun parsesAtomWithZoneAndLinkHref() {
++        val f = NewsPlanner.parseFeed(atom.byteInputStream())
++        assertEquals("Atom лента", f.title)
++        assertEquals(1, f.items.size)
++        assertEquals("urn:1", f.items[0].guid)
++        assertEquals(1_700_000_000_000L, f.items[0].tsMs)
++    }
++
++    @Test fun dates() {
++        assertEquals(1_700_000_000_000L, NewsPlanner.parseDate("Wed, 15 Nov 2023 01:13:20 +0300"))   // 22:13:20 UTC
++        assertEquals(1_700_000_000_000L, NewsPlanner.parseDate("2023-11-14T22:13:20Z"))
++        assertEquals(1_700_000_000_000L, NewsPlanner.parseDate("2023-11-14T22:13:20.456+00:00"))
++        assertEquals(null, NewsPlanner.parseDate("вчера"))
++        assertEquals(null, NewsPlanner.parseDate(""))
++    }
++
++    @Test fun cleansHtml() {
++        assertEquals("Описание с тегами и «кавычками»", NewsPlanner.cleanText("<p>Описание <b>с тегами</b>&nbsp;и &laquo;кавычками&raquo;</p>"))
++        assertEquals("a & b < c", NewsPlanner.cleanText("a &amp; b &lt; c"))
++        assertEquals("A", NewsPlanner.cleanText("&#65;"))
++        assertEquals("A", NewsPlanner.cleanText("&#x41;"))
++    }
++
++    @Test fun planKeepsNewestAscendingAndDedupes() {
++        val items = (1..20).map { NewsItem("g$it", "T$it", "S$it", it * 1000L, "src") } + NewsItem("g20", "dup", "", 20_000L, "src")
++        val p = NewsPlanner.plan(items, utc)
++        assertEquals(NewsPlanner.MAX_NEWS, p.size)
++        assertEquals(p.map { it.tsLocal }.sorted(), p.map { it.tsLocal })
++        assertEquals(20L, p.last().tsLocal)
++        assertEquals(p.size, p.map { it.id }.toSet().size)
++    }
++
++    @Test fun longHeadlineMovesIntoTextShortStaysInTitle() {
++        val short = NewsItem("a", "Коротко", "Описание", 1000, "S")
++        val long = NewsItem("b", "Очень длинный заголовок новости, который точно не влезет в шестьдесят три байта", "Описание", 2000, "S")
++        val p = NewsPlanner.plan(listOf(short, long), utc)
++        assertEquals("Коротко", p[0].title); assertEquals("Описание", p[0].text)
++        assertEquals("", p[1].title); assertTrue(p[1].text.startsWith("Очень длинный заголовок новости"))
++    }
++
++    @Test fun idIsShortAndStable() {
++        val a = NewsItem("https://very.long.example.com/path/to/article?id=123456789&utm=abcdefg", "t", "", 0, "")
++        assertTrue(a.id.length <= 9)
++        assertEquals(a.id, a.copy(title = "other").id)
++    }
++
++    @Test fun fetcherConditionalGetSizeCapAndHttpsOnly() {
++        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
++        var hits = 0
++        server.createContext("/feed") { ex ->
++            hits++
++            if (ex.requestHeaders.getFirst("If-None-Match") == "\"v1\"") {
++                ex.sendResponseHeaders(304, -1)
++            } else {
++                val body = rss.toByteArray()
++                ex.responseHeaders.add("ETag", "\"v1\"")
++                ex.sendResponseHeaders(200, body.size.toLong())
++                ex.responseBody.use { it.write(body) }
++            }
++            ex.close()
++        }
++        server.createContext("/big") { ex ->
++            val body = ByteArray(5000)
++            ex.sendResponseHeaders(200, body.size.toLong()); ex.responseBody.use { it.write(body) }; ex.close()
++        }
++        server.createContext("/err") { ex -> ex.sendResponseHeaders(500, -1); ex.close() }
++        server.start()
++        try {
++            val base = "http://127.0.0.1:${server.address.port}"
++            val f = NewsFetcher(allowCleartext = true, maxBytes = 4000)
++            val first = f.fetch("$base/feed")
++            assertTrue(first is NewsFetcher.Result.Body)
++            assertEquals(2, NewsPlanner.parseFeed((first as NewsFetcher.Result.Body).bytes.inputStream()).items.size)
++            assertTrue(f.fetch("$base/feed") is NewsFetcher.Result.NotModified, "второй запрос - 304 без тела")
++            assertEquals(2, hits)
++            assertFailsWith<IOException> { f.fetch("$base/big") }
++            assertFailsWith<IOException> { f.fetch("$base/err") }
++            assertFailsWith<IOException> { NewsFetcher().fetch("$base/feed") }       // по умолчанию http запрещён
++        } finally {
++            server.stop(0)
++        }
++    }
++
++    @Test fun settingsKeepOnlyHttpsDedupedAndLimited() {
++        val text = "http://insecure.example/rss\nhttps://a.example/rss \n\nhttps://a.example/rss\nмусор\n" +
++            (1..8).joinToString("\n") { "https://f$it.example/rss" }
++        val feeds = NewsSettings.parse(text)
++        assertEquals("https://a.example/rss", feeds.first())
++        assertEquals(NewsSettings.MAX_FEEDS, feeds.size)
++        assertFalse(feeds.any { it.startsWith("http://") })
++    }
++}
+diff --git a/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/SyncPlannersTest.kt b/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/SyncPlannersTest.kt
+new file mode 100644
+index 0000000..a781900
+--- /dev/null
++++ b/composeApp/src/androidUnitTest/kotlin/my/k/dharmax/sync/SyncPlannersTest.kt
+@@ -0,0 +1,82 @@
++package my.k.dharmax.sync
++
++import java.util.TimeZone
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertTrue
++
++class SyncPlannersTest {
++    private val msk = TimeZone.getTimeZone("Europe/Moscow")
++    private val utc = TimeZone.getTimeZone("UTC")
++    private fun row(id: Long, begin: Long, title: String? = "T$id", end: Long = begin + 3_600_000, allDay: Boolean = false, loc: String? = null) =
++        CalendarRow(id, title, begin, end, allDay, loc)
++
++    // ---- WatchText ----
++    @Test fun truncateNeverSplitsCharsAndRespectsBudget() {
++        val src = "Звезда по имени Солнце и ещё много слов"
++        for (max in 4..40) {
++            val t = WatchText.truncateUtf8(src, max)
++            assertTrue(WatchText.utf8Size(t) <= max, "max=$max")
++            assertTrue(t.endsWith("..."))
++        }
++        assertEquals("Привет", WatchText.truncateUtf8("Привет", 12))
++    }
++
++    @Test fun truncateHandlesSurrogatePairs() {
++        val t = WatchText.truncateUtf8("😀😀😀😀😀😀", 14)
++        assertTrue(WatchText.utf8Size(t) <= 14)
++        assertEquals(t, String(t.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
++    }
++
++    @Test fun fitTextShrinksUntilPacketFits() {
++        // "упаковщик" удваивает каждую кавычку, как JSON-экранирование
++        val build: (String) -> String = { "{" + it.replace("\"", "\\\"") + "}" }
++        val json = WatchText.fitText("\"".repeat(400), build)
++        assertTrue(WatchText.utf8Size(json) <= WatchText.MAX_PACKET_BYTES)
++    }
++
++    @Test fun localSecondsAddsZoneOffset() {
++        assertEquals(1_700_000_000L + 3 * 3600, WatchText.localSeconds(1_700_000_000_000L, msk))
++    }
++
++    // ---- CalendarPlanner ----
++    @Test fun calendarSortedLimitedAndUniqueIds() {
++        val rows = (1..40).map { row(it.toLong(), 1_700_000_000_000L + (41 - it) * 86_400_000L) } + row(5, 1_700_000_000_000L + 36 * 86_400_000L)
++        val p = CalendarPlanner.plan(rows, utc)
++        assertEquals(30, p.size)
++        assertEquals(p.map { it.tsLocal }.sorted(), p.map { it.tsLocal })
++        assertEquals(30, p.map { it.id }.toSet().size)
++    }
++
++    @Test fun timedEventUsesZoneAndShowsRange() {
++        val begin = 1_700_000_000_000L
++        val e = CalendarPlanner.plan(listOf(row(1, begin, "Встреча", begin + 5_400_000, loc = "Офис")), msk).single()
++        assertEquals(1_700_000_000L + 3 * 3600, e.tsLocal)
++        assertEquals("01:13–02:43 · Офис", e.text)
++    }
++
++    @Test fun allDayKeepsUtcMidnight() {
++        val m = 1_700_006_400_000L
++        val e = CalendarPlanner.plan(listOf(row(2, m, "Праздник", m + 86_400_000, allDay = true)), msk).single()
++        assertEquals(1_700_006_400L, e.tsLocal)
++        assertEquals("Весь день", e.text)
++    }
++
++    @Test fun blankTitleAndLongFieldsAreHandled() {
++        assertEquals("(без названия)", CalendarPlanner.plan(listOf(row(3, 1L, title = "  ")), utc).single().title)
++        val e = CalendarPlanner.plan(listOf(row(4, 1L, title = "x".repeat(300), loc = "y".repeat(500))), utc).single()
++        assertTrue(WatchText.utf8Size(e.title) <= WatchText.MAX_TITLE && WatchText.utf8Size(e.text) <= WatchText.MAX_TEXT)
++    }
++
++    @Test fun diffLogic() {
++        val a = CalendarPlanner.plan(listOf(row(1, 1L), row(2, 2L)), utc)
++        assertTrue(CalendarPlanner.diff(null, a).changed)
++        val delivered = a.associate { it.id to it.hashCode() }
++        assertFalse(CalendarPlanner.diff(delivered, a).changed)
++        assertTrue(CalendarPlanner.diff(delivered, CalendarPlanner.plan(listOf(row(1, 1L, title = "Новое"), row(2, 2L)), utc)).changed)
++        val d = CalendarPlanner.diff(delivered, CalendarPlanner.plan(listOf(row(1, 1L)), utc))
++        assertTrue(d.changed)
++        assertEquals(listOf("2:2"), d.removedIds)
++    }
++}

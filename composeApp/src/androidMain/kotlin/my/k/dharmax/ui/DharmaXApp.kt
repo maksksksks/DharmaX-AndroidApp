@@ -66,7 +66,7 @@ fun DharmaXApp(
         // READ_PHONE_STATE опционален - без него сигнал в "Статусе телефона" просто
         // отображается как "неизвестно", это не блокирует подключение к часам.
         val requiredGranted = BlePermissions.getRequiredPermissions()
-            .filterNot { it == android.Manifest.permission.READ_PHONE_STATE }
+            .filterNot { it == android.Manifest.permission.READ_PHONE_STATE || it == android.Manifest.permission.READ_CALENDAR }
             .all { result[it] == true }
         if (requiredGranted) {
             scope.launch { watchSync.scanAndConnect() }

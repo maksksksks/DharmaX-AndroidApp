@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import my.k.dharmax.ble.BleProtocol
 import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.media.MediaControlHandler
 
 class WatchNotificationService : NotificationListenerService() {
 
@@ -16,8 +17,27 @@ class WatchNotificationService : NotificationListenerService() {
         private fun shortenKey(key: String): String = if (key.length > 30) key.substring(0, 30) else key
     }
 
+    // Android подключает слушатель после (пере)установки и после выдачи доступа: с этого момента
+    // доступны медиасессии, поэтому именно здесь надёжнее всего (пере)запустить слежение за плеером.
+    override fun onListenerConnected() {
+        MediaControlHandler.getInstance(this).apply {
+            start()
+            bindToWatch(WatchTimeSync.getInstance(this@WatchNotificationService))
+        }
+    }
+
+    // Уведомление плеера - не сообщение: при паузе оно перестаёт быть ongoing, и раньше уходило на часы как обычное.
+    private fun isMediaNotification(sbn: StatusBarNotification): Boolean {
+        val n = sbn.notification
+        if (n.category == android.app.Notification.CATEGORY_TRANSPORT) return true
+        val extras = n.extras ?: return false
+        if (extras.containsKey("android.mediaSession")) return true
+        return extras.getString("android.template")?.endsWith("MediaStyle") == true
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.isOngoing) return
+        if (isMediaNotification(sbn)) return
         val packageName = sbn.packageName
         if (packageName == "android" || packageName == "com.android.systemui") return
 

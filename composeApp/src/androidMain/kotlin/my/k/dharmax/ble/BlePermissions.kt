@@ -18,6 +18,9 @@ object BlePermissions {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        // Опционально: без него события календаря не попадут на часы.
+        permissions.add(Manifest.permission.READ_CALENDAR)
+
         // Опционально: без него сигнал в "Статусе телефона" отображается как "неизвестно".
         permissions.add(Manifest.permission.READ_PHONE_STATE)
 

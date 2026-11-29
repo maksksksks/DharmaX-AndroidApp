@@ -38,7 +38,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        MediaControlHandler.getInstance(this).stop()
         PhoneStatusProvider.getInstance(this).stop()
     }
 }

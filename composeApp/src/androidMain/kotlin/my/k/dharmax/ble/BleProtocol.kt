@@ -41,6 +41,10 @@ object BleProtocol {
     const val ACTION_MEDIA_PLAY_PAUSE = 0x10
     const val ACTION_MEDIA_NEXT = 0x11
     const val ACTION_MEDIA_PREV = 0x12
+    const val ACTION_MEDIA_SEEK_BACK = 0x13   // -15 с
+    const val ACTION_MEDIA_SEEK_FWD = 0x14    // +15 с
+    const val ACTION_MEDIA_VOL_UP = 0x15
+    const val ACTION_MEDIA_VOL_DOWN = 0x16
 
     // ---- Типы JSON-пакетов "t" (телефон -> часы) на характеристике CHAR_NOTIFY ----
     private const val TYPE_NOTIFY_NEW = "n_new"
@@ -72,13 +76,14 @@ object BleProtocol {
         text: String,
         group: String = "",
         ts: Long = nowSec(),
-    ): String = packet(TYPE_EVENT_NEW, feedItem(id, calendarName, title, text, group, ts))
+        silent: Boolean = false,
+    ): String = packet(TYPE_EVENT_NEW, feedItem(id, calendarName, title, text, group, ts, silent))
 
     fun eventDelete(id: String? = null, group: String? = null): String =
         packet(TYPE_EVENT_DEL, deleteItem(id, group))
 
     // -- Новости (news_new) - у часов нет обработчика удаления новости --
-    fun newsNew(id: String, source: String, title: String, text: String, ts: Long = nowSec()): String =
+    fun newsNew(id: String, source: String, title: String, text: String, ts: Long = nowSec(), silent: Boolean = false): String =
         packet(
             TYPE_NEWS_NEW,
             JSONObject().apply {
@@ -87,6 +92,7 @@ object BleProtocol {
                 put("title", title)
                 put("txt", text)
                 put("ts", ts)
+                if (silent) put("sil", 1)
             },
         )
 
@@ -118,7 +124,8 @@ object BleProtocol {
     private fun packet(type: String, data: JSONObject): String =
         JSONObject().put("t", type).put("d", data).toString()
 
-    private fun feedItem(id: String, app: String, title: String, text: String, group: String, ts: Long) =
+    // silent = фоновая синхронизация: часы не вибрируют (иначе 30 событий при подключении = 30 вибраций)
+    private fun feedItem(id: String, app: String, title: String, text: String, group: String, ts: Long, silent: Boolean = false) =
         JSONObject().apply {
             put("id", id)
             put("app", app)
@@ -126,6 +133,7 @@ object BleProtocol {
             put("txt", text)
             put("ts", ts)
             if (group.isNotEmpty()) put("grp", group)
+            if (silent) put("sil", 1)
         }
 
     private fun deleteItem(id: String?, group: String?) =

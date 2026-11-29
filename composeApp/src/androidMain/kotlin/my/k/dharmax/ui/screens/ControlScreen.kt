@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +38,8 @@ import kotlinx.coroutines.launch
 import my.k.dharmax.ble.BleForegroundService
 import my.k.dharmax.ble.BleProtocol
 import my.k.dharmax.ble.WatchTimeSync
+import my.k.dharmax.sync.NewsSettings
+import my.k.dharmax.sync.WatchSyncCoordinator
 import my.k.dharmax.notifications.isNotificationListenerEnabled
 
 @Composable
@@ -143,6 +146,8 @@ fun ControlScreen(
 
         NotificationAccessRow(context)
 
+        NewsFeedsRow(context)
+
         Spacer(Modifier.height(20.dp))
         TestPacketsSection(watchSync = watchSync, scope = scope, enabled = isConnected)
 
@@ -177,6 +182,27 @@ private fun NotificationAccessRow(context: Context) {
             color = MaterialTheme.colorScheme.primary,
         )
     }
+}
+
+/** RSS/Atom-ленты для экрана новостей на часах: по одной https-ссылке в строке. */
+@Composable
+private fun NewsFeedsRow(context: Context) {
+    var text by remember { mutableStateOf(NewsSettings.feedsText(context)) }
+    Spacer(Modifier.height(12.dp))
+    Text(
+        "Новости: RSS-ленты (https, по одной в строке, до ${NewsSettings.MAX_FEEDS})",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Spacer(Modifier.height(4.dp))
+    OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+    Spacer(Modifier.height(4.dp))
+    OutlinedButton(
+        onClick = {
+            NewsSettings.setFeedsText(context, text)
+            WatchSyncCoordinator.requestNewsRefresh()
+        },
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+    ) { Text("Сохранить ленты") }
 }
 
 /** Кнопки ручной отправки тестовых пакетов каждого типа — для проверки протокола без реальных данных. */

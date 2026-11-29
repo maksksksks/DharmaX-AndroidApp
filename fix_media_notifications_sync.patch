@@ -1,0 +1,212 @@
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
+index acfaa80..7ba0fce 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ble/BleForegroundService.kt
+@@ -25,6 +25,7 @@ import my.k.dharmax.R
+ import my.k.dharmax.notifications.NotificationActionReceiver
+ import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SEND_TEST
+ import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SYNC_TIME
++import my.k.dharmax.media.MediaControlHandler
+ import my.k.dharmax.sync.WatchSyncCoordinator
+ import my.k.dharmax.ui.MainActivity
+ 
+@@ -91,6 +92,12 @@ class BleForegroundService : Service() {
+             isRunning = true
+             startForeground(NOTIFICATION_ID, buildNotification("Подключение...", isConnected = false))
+ 
++            // Плеер должен работать и без открытого экрана приложения (кнопки часов -> медиасессия)
++            MediaControlHandler.getInstance(this).apply {
++                start()
++                bindToWatch(WatchTimeSync.getInstance(this@BleForegroundService))
++            }
++
+             syncCoordinator = WatchSyncCoordinator(this, serviceScope).also { it.start() }
+ 
+             stateCollectionJob?.cancel()
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
+index fdd9b46..059a08d 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/media/MediaControlHandler.kt
+@@ -10,6 +10,7 @@ import android.media.session.PlaybackState
+ import android.os.SystemClock
+ import android.util.Log
+ import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -58,44 +59,75 @@ class MediaControlHandler private constructor(private val context: Context) {
+     private val listenerComponent = ComponentName(context, WatchNotificationService::class.java)
+ 
+     private var activeController: MediaController? = null
++    private var controllers: List<MediaController> = emptyList()
++    private var started = false
++    private var bindJob: Job? = null
++
++    // Колбэк висит на ВСЕХ активных сессиях: так видно, когда другой плеер начал играть
+     private val controllerCallback = object : MediaController.Callback() {
+         override fun onMetadataChanged(metadata: MediaMetadata?) = refreshSnapshot()
+-        override fun onPlaybackStateChanged(state: PlaybackState?) = refreshSnapshot()
+-        override fun onSessionDestroyed() {
+-            activeController = null
+-            _snapshot.value = MediaSnapshot(hasActiveSession = false)
+-        }
++        override fun onPlaybackStateChanged(state: PlaybackState?) { pickActive(); refreshSnapshot() }
++        override fun onSessionDestroyed() = rebindAll(safeActiveSessions())
+     }
+ 
+     private val _snapshot = MutableStateFlow(MediaSnapshot(hasActiveSession = false))
+     val snapshot: StateFlow<MediaSnapshot> = _snapshot.asStateFlow()
+ 
+-    private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+-        bindTo(controllers?.firstOrNull())
++    private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { list ->
++        rebindAll(list.orEmpty())
+     }
+ 
+-    /** Начать слежение за активными медиасессиями. Вызывать один раз после выдачи доступа к уведомлениям. */
++    private fun safeActiveSessions(): List<MediaController> =
++        try { sessionManager.getActiveSessions(listenerComponent) } catch (e: SecurityException) { emptyList() }
++
++    /**
++     * Начать слежение за медиасессиями. Идемпотентно: вызывается из Activity, из сервиса и из
++     * [WatchNotificationService.onListenerConnected] (после обновления/переустановки приложения Android
++     * заново подключает слушатель уведомлений - именно тогда сессии снова становятся доступны).
++     */
++    @Synchronized
+     fun start() {
++        if (started) return
+         try {
+             sessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
+-            bindTo(sessionManager.getActiveSessions(listenerComponent).firstOrNull())
++            started = true
++            rebindAll(sessionManager.getActiveSessions(listenerComponent))
+         } catch (e: SecurityException) {
+-            Log.w(TAG, "Нет доступа к медиасессиям — включите доступ к уведомлениям", e)
++            Log.w(TAG, "Нет доступа к медиасессиям - включите доступ к уведомлениям", e)
+         }
+     }
+ 
++    @Synchronized
+     fun stop() {
+-        try {
+-            sessionManager.removeOnActiveSessionsChangedListener(sessionsListener)
+-        } catch (_: Exception) {
+-        }
+-        activeController?.unregisterCallback(controllerCallback)
++        started = false
++        try { sessionManager.removeOnActiveSessionsChangedListener(sessionsListener) } catch (_: Exception) {}
++        controllers.forEach { it.unregisterCallback(controllerCallback) }
++        controllers = emptyList()
+         activeController = null
++        _snapshot.value = MediaSnapshot(hasActiveSession = false)
++    }
++
++    private fun rebindAll(list: List<MediaController>) {
++        controllers.forEach { it.unregisterCallback(controllerCallback) }
++        controllers = list
++        list.forEach { it.registerCallback(controllerCallback) }
++        activeController = null
++        pickActive()
++        refreshSnapshot()
++    }
++
++    /** Играющая сессия важнее; иначе остаёмся на текущей (поставленный на паузу плеер НЕ теряется), иначе первая. */
++    private fun pickActive() {
++        activeController = controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
++            ?: activeController?.takeIf { it in controllers }
++            ?: controllers.firstOrNull()
+     }
+ 
+     /** Слушать команды с часов и применять их к активной медиасессии. */
++    @Synchronized
+     fun bindToWatch(watchSync: WatchTimeSync) {
+-        scope.launch {
++        if (bindJob?.isActive == true) return          // иначе после пересоздания Activity каждая кнопка выполнялась бы дважды
++        bindJob = scope.launch {
+             watchSync.actionEvents.collect { code ->
+                 when (code) {
+                     BleProtocol.ACTION_MEDIA_PLAY_PAUSE -> togglePlayPause()
+@@ -160,13 +192,6 @@ class MediaControlHandler private constructor(private val context: Context) {
+         }
+     }
+ 
+-    private fun bindTo(controller: MediaController?) {
+-        activeController?.unregisterCallback(controllerCallback)
+-        activeController = controller
+-        controller?.registerCallback(controllerCallback)
+-        refreshSnapshot()
+-    }
+-
+     private fun refreshSnapshot() {
+         val controller = activeController
+         if (controller == null) {
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/notifications/WatchNotificationService.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/notifications/WatchNotificationService.kt
+index 3b98705..490466b 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/notifications/WatchNotificationService.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/notifications/WatchNotificationService.kt
+@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+ import my.k.dharmax.ble.BleProtocol
+ import my.k.dharmax.ble.WatchTimeSync
++import my.k.dharmax.media.MediaControlHandler
+ 
+ class WatchNotificationService : NotificationListenerService() {
+ 
+@@ -16,8 +17,27 @@ class WatchNotificationService : NotificationListenerService() {
+         private fun shortenKey(key: String): String = if (key.length > 30) key.substring(0, 30) else key
+     }
+ 
++    // Android подключает слушатель после (пере)установки и после выдачи доступа: с этого момента
++    // доступны медиасессии, поэтому именно здесь надёжнее всего (пере)запустить слежение за плеером.
++    override fun onListenerConnected() {
++        MediaControlHandler.getInstance(this).apply {
++            start()
++            bindToWatch(WatchTimeSync.getInstance(this@WatchNotificationService))
++        }
++    }
++
++    // Уведомление плеера - не сообщение: при паузе оно перестаёт быть ongoing, и раньше уходило на часы как обычное.
++    private fun isMediaNotification(sbn: StatusBarNotification): Boolean {
++        val n = sbn.notification
++        if (n.category == android.app.Notification.CATEGORY_TRANSPORT) return true
++        val extras = n.extras ?: return false
++        if (extras.containsKey("android.mediaSession")) return true
++        return extras.getString("android.template")?.endsWith("MediaStyle") == true
++    }
++
+     override fun onNotificationPosted(sbn: StatusBarNotification) {
+         if (sbn.isOngoing) return
++        if (isMediaNotification(sbn)) return
+         val packageName = sbn.packageName
+         if (packageName == "android" || packageName == "com.android.systemui") return
+ 
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt
+index 2283e9e..693902e 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/sync/WatchSyncCoordinator.kt
+@@ -33,7 +33,10 @@ class WatchSyncCoordinator(context: Context, private val scope: CoroutineScope)
+ 
+     fun start() {
+         jobs += scope.launch {
+-            watch.state.map { watch.isConnected }.distinctUntilChanged().collect { connected ->
++            // Syncing (синхронизация времени) - тоже "связь есть". Раньше isConnected мигал на ней:
++            // синхронизация останавливалась и перезапускалась, пакеты шли заново.
++            watch.state.map { it is WatchTimeSync.BleState.Connected || it is WatchTimeSync.BleState.Syncing ||
++                it is WatchTimeSync.BleState.SyncComplete }.distinctUntilChanged().collect { connected ->
+                 if (connected) { calendar.start(); news.start() } else { calendar.stop(); news.stop() }
+             }
+         }
+diff --git a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/MainActivity.kt b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/MainActivity.kt
+index 76dd6ce..964b5ef 100644
+--- a/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/MainActivity.kt
++++ b/composeApp/src/androidMain/kotlin/my/k/dharmax/ui/MainActivity.kt
+@@ -38,7 +38,6 @@ class MainActivity : ComponentActivity() {
+ 
+     override fun onDestroy() {
+         super.onDestroy()
+-        MediaControlHandler.getInstance(this).stop()
+         PhoneStatusProvider.getInstance(this).stop()
+     }
+ }
+\ No newline at end of file

@@ -25,6 +25,8 @@ import my.k.dharmax.R
 import my.k.dharmax.notifications.NotificationActionReceiver
 import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SEND_TEST
 import my.k.dharmax.notifications.NotificationActionReceiver.Companion.ACTION_SYNC_TIME
+import my.k.dharmax.media.MediaControlHandler
+import my.k.dharmax.sync.WatchSyncCoordinator
 import my.k.dharmax.ui.MainActivity
 
 class BleForegroundService : Service() {
@@ -55,6 +57,7 @@ class BleForegroundService : Service() {
     @Volatile
     private var isRunning = false
     private var stateCollectionJob: Job? = null
+    private var syncCoordinator: WatchSyncCoordinator? = null   // календарь и новости, пока часы подключены
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onCreate() {
@@ -89,6 +92,14 @@ class BleForegroundService : Service() {
             isRunning = true
             startForeground(NOTIFICATION_ID, buildNotification("Подключение...", isConnected = false))
 
+            // Плеер должен работать и без открытого экрана приложения (кнопки часов -> медиасессия)
+            MediaControlHandler.getInstance(this).apply {
+                start()
+                bindToWatch(WatchTimeSync.getInstance(this@BleForegroundService))
+            }
+
+            syncCoordinator = WatchSyncCoordinator(this, serviceScope).also { it.start() }
+
             stateCollectionJob?.cancel()
             stateCollectionJob = serviceScope.launch {
                 WatchTimeSync.getInstance(this@BleForegroundService)
@@ -119,6 +130,8 @@ class BleForegroundService : Service() {
         }
         actionReceiver = null
         stateCollectionJob?.cancel()
+        syncCoordinator?.stop()
+        syncCoordinator = null
         serviceScope.cancel()
         isRunning = false
     }
