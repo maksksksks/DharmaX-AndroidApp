@@ -27,6 +27,8 @@
 
     <!-- События календаря (в т.ч. Google-аккаунта) читаются из системного Calendar Provider -->
     <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <!-- Уровень сигнала сети для статуса телефона на часах -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <!-- Новости: RSS/Atom по https -->
     <uses-permission android:name="android.permission.INTERNET" />
 

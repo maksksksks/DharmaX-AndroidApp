@@ -33,15 +33,13 @@ class NewsSync(
 
     // Разобранные ленты по ссылкам: нужны, когда сервер ответил 304 (тела нет, а новости остаются в плане)
     private val cache = HashMap<String, List<NewsItem>>()
-    @Volatile private var delivered: Set<String>? = null     // id отправленных новостей; null - слать всё заново
-
+    @Volatile private var delivered: Set<String>? = null 
     private val tick = Runnable { refresh() }
 
     fun start() {
         if (running) return
         running = true
-        delivered = null
-        refreshNow()
+        refreshNow()                       // что уже на часах, помнит диск: повторно ничего не уйдёт
     }
 
     fun stop() {
@@ -49,6 +47,12 @@ class NewsSync(
         handler.removeCallbacks(tick)
         job?.cancel()
         job = null
+    }
+
+    /** Часы сообщили, что у них пусто (перезагрузка): забываем отправленное, на часы уйдут последние новости. */
+    fun forceResend() {
+        NewsSettings.clearDelivered(context)
+        refreshNow()
     }
 
     /** Обновить сейчас (например, после смены списка лент). */
@@ -77,18 +81,22 @@ class NewsSync(
                 }
             }
             val planned = NewsPlanner.plan(cache.values.flatten(), TimeZone.getDefault())
-            val known = delivered
-            val fresh = if (known == null) planned else planned.filter { it.id !in known }
+            val saved = NewsSettings.loadDelivered(context)
+            val decision = NewsDelivery.decide(planned, saved)
 
+            // Пропущенные из-за лимита помечаем доставленными сразу: иначе при каждом цикле они копились бы потоком
+            var delivered = NewsDelivery.remember(saved, decision.skipped)
             var ok = true
-            for (n in fresh) {                                   // от старых к новым
+            for (n in decision.toSend) {                          // от старых к новым
                 val json = WatchText.fitText(n.text) {
                     BleProtocol.newsNew(id = n.id, source = n.source, title = n.title, text = it, ts = n.tsLocal, silent = true)
                 }
                 if (!send(json)) { ok = false; break }
+                delivered = NewsDelivery.remember(delivered, listOf(n.id))
             }
-            delivered = if (ok) planned.map { it.id }.toSet() else null
-            if (ok && fresh.isNotEmpty()) Log.i(TAG, "Новостей отправлено: ${fresh.size}")
+            NewsSettings.saveDelivered(context, delivered)
+            if (ok && decision.toSend.isNotEmpty()) Log.i(TAG, "Новостей отправлено: ${decision.toSend.size}")
+
             handler.post { if (running) handler.postDelayed(tick, if (failed || !ok) RETRY_MS else INTERVAL_MS) }
         }
     }

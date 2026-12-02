@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +28,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import my.k.dharmax.ble.WatchTimeSync
 import my.k.dharmax.phone.PhoneStatusProvider
+import my.k.dharmax.phone.PhoneStatusSettings
+import my.k.dharmax.sync.WatchSyncCoordinator
 
 @Composable
 fun PhoneStatusScreen(
@@ -36,19 +39,14 @@ fun PhoneStatusScreen(
     modifier: Modifier = Modifier,
 ) {
     var snapshot by remember { mutableStateOf(phoneStatus.currentSnapshot()) }
-    var autoSend by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    // Автоотправку ведёт фоновая синхронизация (WatchSyncCoordinator); здесь только переключатель, по умолчанию включён
+    var autoSend by remember { mutableStateOf(PhoneStatusSettings.autoSend(context)) }
 
     LaunchedEffect(Unit) {
         while (true) {
             snapshot = phoneStatus.currentSnapshot()
             delay(3000)
-        }
-    }
-
-    LaunchedEffect(autoSend) {
-        while (autoSend) {
-            watchSync.sendJson(phoneStatus.buildStatusPacket())
-            delay(30_000)
         }
     }
 
@@ -64,14 +62,21 @@ fun PhoneStatusScreen(
             "Батарея",
             if (snapshot.batteryPercent >= 0) "${snapshot.batteryPercent}%${if (snapshot.charging) " (заряжается)" else ""}" else "неизвестно",
         )
-        StatusRow("Сигнал", snapshot.signalPercent?.let { "$it%" } ?: "неизвестно (нет разрешения READ_PHONE_STATE)")
+        StatusRow("Сигнал", snapshot.signalPercent?.let { "$it%" } ?: "неизвестно (выдайте разрешение «Телефон» приложению)")
         StatusRow("Оператор", snapshot.carrier)
 
         Spacer(Modifier.height(24.dp))
 
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Авто-отправка каждые 30 сек", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-            Switch(checked = autoSend, onCheckedChange = { autoSend = it })
+            Text("Авто-отправка при изменении (сигнал, батарея)", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Switch(
+                checked = autoSend,
+                onCheckedChange = {
+                    autoSend = it
+                    PhoneStatusSettings.setAutoSend(context, it)
+                    if (it) WatchSyncCoordinator.requestPhoneStatusRefresh()
+                },
+            )
         }
 
         Spacer(Modifier.height(16.dp))

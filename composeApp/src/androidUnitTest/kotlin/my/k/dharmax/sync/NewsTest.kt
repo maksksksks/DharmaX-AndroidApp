@@ -62,8 +62,8 @@ class NewsTest {
     }
 
     @Test fun planKeepsNewestAscendingAndDedupes() {
-        val items = (1..20).map { NewsItem("g$it", "T$it", "S$it", it * 1000L, "src") } + NewsItem("g20", "dup", "", 20_000L, "src")
-        val p = NewsPlanner.plan(items, utc)
+        val items = (1..20).map { NewsItem("g$it", "T$it", "S$it", it * 1000L, "src") } + NewsItem("g20", "T20", "", 20_000L, "src")
+        val p = NewsPlanner.plan(items, utc, nowMs = 30_000L)
         assertEquals(NewsPlanner.MAX_NEWS, p.size)
         assertEquals(p.map { it.tsLocal }.sorted(), p.map { it.tsLocal })
         assertEquals(20L, p.last().tsLocal)
@@ -73,15 +73,24 @@ class NewsTest {
     @Test fun longHeadlineMovesIntoTextShortStaysInTitle() {
         val short = NewsItem("a", "Коротко", "Описание", 1000, "S")
         val long = NewsItem("b", "Очень длинный заголовок новости, который точно не влезет в шестьдесят три байта", "Описание", 2000, "S")
-        val p = NewsPlanner.plan(listOf(short, long), utc)
+        val p = NewsPlanner.plan(listOf(short, long), utc, nowMs = 3000L)
         assertEquals("Коротко", p[0].title); assertEquals("Описание", p[0].text)
         assertEquals("", p[1].title); assertTrue(p[1].text.startsWith("Очень длинный заголовок новости"))
     }
 
-    @Test fun idIsShortAndStable() {
-        val a = NewsItem("https://very.long.example.com/path/to/article?id=123456789&utm=abcdefg", "t", "", 0, "")
+    @Test fun idIsShortAndSameForSameHeadlineFromDifferentFeeds() {
+        val a = NewsItem("https://feed1/x?id=1", "В Москве  открыли «новую» станцию!", "", 0, "A")
+        val b = NewsItem("urn:other-guid", "в москве открыли новую станцию", "", 5, "B")
         assertTrue(a.id.length <= 9)
-        assertEquals(a.id, a.copy(title = "other").id)
+        assertEquals(a.id, b.id)                                  // одна новость из двух лент = один id
+        assertTrue(a.id != a.copy(title = "Совсем другая новость").id)
+    }
+
+    @Test fun oldNewsAreDropped() {
+        val day = NewsPlanner.MAX_AGE_MS
+        val now = 10 * day
+        val p = NewsPlanner.plan(listOf(NewsItem("a", "Старая", "", now - day - 1, "S"), NewsItem("b", "Свежая", "", now - 1000, "S")), utc, nowMs = now)
+        assertEquals(listOf("Свежая"), p.map { it.title })
     }
 
     @Test fun fetcherConditionalGetSizeCapAndHttpsOnly() {

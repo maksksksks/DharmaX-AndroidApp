@@ -182,6 +182,31 @@ class MediaControlHandler private constructor(private val context: Context) {
         }
     }
 
+    /** Позиция с экстраполяцией: система отдаёт точку отсчёта, а не бегущее время. */
+    private fun livePositionMs(c: MediaController): Long {
+        val st = c.playbackState ?: return 0L
+        var pos = st.position
+        if (pos == PlaybackState.PLAYBACK_POSITION_UNKNOWN) return 0L
+        if (st.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0) {
+            pos += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) * st.playbackSpeed).toLong()
+        }
+        return pos.coerceAtLeast(0L)
+    }
+
+    /** Пакет с ТЕКУЩИМ состоянием плеера (позиция уже пересчитана) - для автоотправки на часы. Без плеера - пустой. */
+    fun livePacket(): String {
+        val c = activeController ?: return BleProtocol.mediaState("", "", 0, 0, false)
+        val md = c.metadata
+        val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        return BleProtocol.mediaState(
+            md?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty(),
+            md?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty(),
+            (livePositionMs(c).coerceAtMost(if (dur > 0) dur else Long.MAX_VALUE) / 1000L).toInt(),
+            (dur.coerceAtLeast(0L) / 1000L).toInt(),
+            c.playbackState?.state == PlaybackState.STATE_PLAYING,
+        )
+    }
+
     /** JSON для ручной отправки на часы (кнопка "Отправить состояние" на экране плеера). */
     fun buildStatePacket(): String {
         val snap = _snapshot.value

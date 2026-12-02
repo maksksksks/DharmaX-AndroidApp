@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
@@ -97,7 +99,7 @@ fun ControlScreen(
     val isConnected = bleState is WatchTimeSync.BleState.Connected || bleState is WatchTimeSync.BleState.SyncComplete
 
     Column(
-        modifier = modifier.fillMaxSize().padding(24.dp),
+        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -147,6 +149,8 @@ fun ControlScreen(
         NotificationAccessRow(context)
 
         NewsFeedsRow(context)
+
+        WeatherSettingsSection(context)
 
         Spacer(Modifier.height(20.dp))
         TestPacketsSection(watchSync = watchSync, scope = scope, enabled = isConnected)

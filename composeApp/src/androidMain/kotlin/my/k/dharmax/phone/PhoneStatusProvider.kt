@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.BatteryManager
+import android.os.Build
 import android.telephony.PhoneStateListener
 import android.telephony.SignalStrength
 import android.telephony.TelephonyManager
@@ -39,11 +40,18 @@ class PhoneStatusProvider private constructor(private val context: Context) {
     private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
     private var lastSignalLevel: Int? = null
 
+    /** Вызывается при изменении уровня сигнала (для автоотправки на часы). */
+    @Volatile var onSignalChanged: (() -> Unit)? = null
+
     @Suppress("DEPRECATION")
     private val phoneStateListener = object : PhoneStateListener() {
         @Suppress("DEPRECATION")
         override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
-            lastSignalLevel = signalStrength.level // 0..4
+            val level = signalStrength.level // 0..4
+            if (level != lastSignalLevel) {
+                lastSignalLevel = level
+                onSignalChanged?.invoke()
+            }
         }
     }
 
@@ -51,6 +59,10 @@ class PhoneStatusProvider private constructor(private val context: Context) {
     fun start() {
         if (hasReadPhoneState()) {
             try {
+                // Начальное значение: колбэк сработает только при ИЗМЕНЕНИИ сигнала, а часы ждут данные сразу
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && lastSignalLevel == null) {
+                    lastSignalLevel = telephonyManager.signalStrength?.level
+                }
                 telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_SIGNAL_STRENGTHS)
             } catch (_: SecurityException) {
                 // Разрешение отозвали между проверкой и вызовом — остаёмся с signal=null.

@@ -46,6 +46,11 @@ object BleProtocol {
     const val ACTION_MEDIA_VOL_UP = 0x15
     const val ACTION_MEDIA_VOL_DOWN = 0x16
 
+    // Часы -> телефон: служебные сигналы (см. ТЗ на прошивку)
+    const val ACTION_SCREEN_PLAYER_OPENED = 0x20   // на часах открылся экран плеера
+    const val ACTION_SCREEN_PLAYER_CLOSED = 0x21   // экран плеера закрылся
+    const val ACTION_WATCH_STORE_EMPTY = 0x22      // после подключения: на часах нет новостей/событий (после перезагрузки) - прислать заново
+
     // ---- Типы JSON-пакетов "t" (телефон -> часы) на характеристике CHAR_NOTIFY ----
     private const val TYPE_NOTIFY_NEW = "n_new"
     private const val TYPE_NOTIFY_DEL = "n_del"
@@ -54,6 +59,7 @@ object BleProtocol {
     private const val TYPE_NEWS_NEW = "news_new"
     private const val TYPE_MEDIA = "media"
     private const val TYPE_PHONE_STATUS = "phone_status"
+    private const val TYPE_WEATHER = "weather"
 
     // -- Уведомления (n_new/n_del) --
     fun notificationNew(
@@ -120,6 +126,9 @@ object BleProtocol {
                 put("carrier", carrier)
             },
         )
+
+    /** Погода: состав полей - в weather/WeatherPacket.kt. */
+    fun weatherPacket(data: JSONObject): String = packet(TYPE_WEATHER, data)
 
     private fun packet(type: String, data: JSONObject): String =
         JSONObject().put("t", type).put("d", data).toString()

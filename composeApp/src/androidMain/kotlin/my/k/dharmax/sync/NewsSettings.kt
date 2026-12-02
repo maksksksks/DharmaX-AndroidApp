@@ -20,6 +20,21 @@ object NewsSettings {
 
     fun feeds(context: Context): List<String> = parse(feedsText(context))
 
+    // ---- Что уже отправлено на часы: хранится НА ДИСКЕ, переживает переподключение и перезапуск ----
+    private const val KEY_DELIVERED = "delivered"
+
+    /** null - ни разу не сохраняли (первый запуск). */
+    fun loadDelivered(context: Context): List<String>? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_DELIVERED, null)?.lines()?.filter { it.isNotEmpty() }
+
+    fun saveDelivered(context: Context, ids: List<String>) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_DELIVERED, ids.joinToString("\n")).apply()
+    }
+
+    fun clearDelivered(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_DELIVERED).apply()
+    }
+
     /** Только https, без повторов, не больше [MAX_FEEDS] (каждая лента - отдельный запрос). */
     fun parse(text: String): List<String> =
         text.lines().map { it.trim() }.filter { it.startsWith("https://") && it.length > 12 }.distinct().take(MAX_FEEDS)

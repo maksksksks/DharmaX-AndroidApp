@@ -73,6 +73,12 @@ class CalendarSync(
         handler.postDelayed(refreshRunnable, REFRESH_MS)
     }
 
+    /** Часы сообщили, что у них пусто (перезагрузка): отправить всё заново. */
+    fun forceResend() {
+        delivered = null
+        schedule(0)
+    }
+
     fun stop() {
         if (!running) return
         running = false

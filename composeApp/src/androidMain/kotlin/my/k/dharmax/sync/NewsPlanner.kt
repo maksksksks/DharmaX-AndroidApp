@@ -10,8 +10,11 @@ import java.util.TimeZone
 import javax.xml.parsers.SAXParserFactory
 
 data class NewsItem(val guid: String, val title: String, val summary: String, val tsMs: Long, val source: String) {
-    /** Короткий стабильный id (поле id на часах - 63 байта). */
-    val id: String get() = "n" + Integer.toHexString(guid.hashCode())
+    /**
+     * Короткий стабильный id (поле id на часах - 63 байта). Считается по ЗАГОЛОВКУ, а не по guid: одну и ту же
+     * новость разные ленты публикуют с разными guid, и раньше она приходила на часы несколько раз.
+     */
+    val id: String get() = "n" + Integer.toHexString(NewsPlanner.normalizeTitle(title).hashCode())
 }
 
 data class ParsedFeed(val title: String, val items: List<NewsItem>)
@@ -22,6 +25,11 @@ data class PlannedNews(val id: String, val source: String, val title: String, va
 /** Разбор RSS 2.0 / Atom потоковым SAX (без дерева в памяти) и подготовка новостей. Без Android API. */
 object NewsPlanner {
     const val MAX_NEWS = 15
+    const val MAX_AGE_MS = 24 * 60 * 60 * 1000L       // старше суток - не новость
+
+    /** Заголовок без регистра, знаков препинания и разметки: "Foo!  bar" и "foo bar" - одна новость. */
+    fun normalizeTitle(title: String): String =
+        cleanText(title).lowercase().filter { it.isLetterOrDigit() }
 
     fun parseFeed(input: InputStream, nowMs: Long = System.currentTimeMillis()): ParsedFeed {
         val h = FeedHandler(nowMs)
@@ -114,8 +122,8 @@ object NewsPlanner {
      * Заголовок прошивки - 63 байта (~31 русская буква): если не влезает, он целиком уходит в текст
      * (159 байт), а заголовок остаётся пустым - так читается вся новость, а не обрубок.
      */
-    fun plan(items: List<NewsItem>, tz: TimeZone, max: Int = MAX_NEWS): List<PlannedNews> =
-        items.distinctBy { it.id }.sortedByDescending { it.tsMs }.take(max).sortedBy { it.tsMs }.map { n ->
+    fun plan(items: List<NewsItem>, tz: TimeZone, max: Int = MAX_NEWS, nowMs: Long = System.currentTimeMillis()): List<PlannedNews> =
+        items.filter { it.tsMs >= nowMs - MAX_AGE_MS }.distinctBy { it.id }.sortedByDescending { it.tsMs }.take(max).sortedBy { it.tsMs }.map { n ->
             val headline = cleanText(n.title)
             val summary = cleanText(n.summary)
             val fits = WatchText.utf8Size(headline) <= WatchText.MAX_TITLE
